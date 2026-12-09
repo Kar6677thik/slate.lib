@@ -1,5 +1,5 @@
 "use client";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { useWorkspace } from "@/features/notes/workspace-context";
 import { useCommandRegistry } from "@/features/commands/use-command-registry";
 import { useApi } from "@/lib/auth/context";
@@ -18,21 +18,44 @@ export function useShortcuts() {
   const { executeById } = useCommandRegistry();
   const api = useApi();
   const { prefs } = usePreferences();
+  // J/K presses run one after another and each starts where the previous one landed. Refs, not effect state,
+  // so a save or other workspace update in the meantime does not drop a pending press.
+  const latest = useRef(w);
+  latest.current = w;
+  const queue = useRef<Promise<void>>(Promise.resolve());
+  const landed = useRef<{ from: string; id: string; path: string } | null>(null);
+  const mounted = useRef(true);
   useEffect(() => {
-    // Each press takes a ticket; switching tabs or leaving re-renders this effect and voids every ticket.
-    let live = true;
-    let latest = 0;
-    const step = async (direction: 1 | -1) => {
-      const tab = w.tabs.find((t) => t.id === w.active);
-      if (!tab) return;
-      const ticket = ++latest;
-      try {
-        const entries = await folderEntries((path, page) => api.list(path, page), folderOf(tab.path));
-        const next = siblingNote(entries, tab.path, direction);
-        if (next?.id && live && ticket === latest) w.open(next.id);
-      } catch {
-        // Reading the folder failed: the shortcut does nothing rather than interrupt reading with an error.
-      }
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    /** The note being read, counting one this shortcut opened that the workspace has not rendered or loaded yet. */
+    const position = () => {
+      const { active, tabs } = latest.current;
+      if (!active) return null;
+      const hop = landed.current;
+      if (hop && (active === hop.id || active === hop.from)) return { id: hop.id, path: hop.path };
+      const tab = tabs.find((t) => t.id === active);
+      return tab?.path ? { id: active, path: tab.path } : null;
+    };
+    const step = (direction: 1 | -1) => {
+      queue.current = queue.current.then(async () => {
+        const start = position();
+        if (!start) return;
+        try {
+          const entries = await folderEntries((path, page) => api.list(path, page), folderOf(start.path));
+          const next = siblingNote(entries, start.path, direction);
+          // The reader chose another tab, or left, while the folder loaded: that choice wins.
+          if (!next?.id || !mounted.current || position()?.id !== start.id) return;
+          landed.current = { from: start.id, id: next.id, path: next.path };
+          latest.current.open(next.id);
+        } catch {
+          // Reading the folder failed: the shortcut does nothing rather than interrupt reading with an error.
+        }
+      });
     };
     const onKey = (e: KeyboardEvent) => {
       // J and K walk the notes of the open note's folder, like turning pages, whenever no field has the keyboard.
@@ -87,9 +110,6 @@ export function useShortcuts() {
       }
     };
     window.addEventListener("keydown", onKey);
-    return () => {
-      live = false;
-      window.removeEventListener("keydown", onKey);
-    };
+    return () => window.removeEventListener("keydown", onKey);
   }, [api, executeById, prefs.aiEnabled, w]);
 }

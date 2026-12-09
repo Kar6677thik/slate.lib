@@ -118,20 +118,31 @@ export function ReaderComments({
       });
     };
     run();
+    // A new line length resizes the article without always resizing the container; watch both. The article
+    // can arrive after this effect (the reader loads lazily), so it is picked up whenever the DOM changes.
+    const resize = new ResizeObserver(run);
+    resize.observe(container);
+    let watched: HTMLElement | null = null;
+    const watchArticle = () => {
+      const article = articleIn(container);
+      if (article === watched) return;
+      if (watched) resize.unobserve(watched);
+      watched = article;
+      if (article) resize.observe(article);
+    };
+    watchArticle();
     // The comment layer itself lives in the container; its own updates must not trigger re-anchoring.
     const observer = new MutationObserver((records) => {
       const outside = records.some((record) => {
         const target = record.target instanceof Element ? record.target : record.target.parentElement;
         return !target?.closest(".comment-layer");
       });
-      if (outside) run();
+      if (outside) {
+        watchArticle();
+        run();
+      }
     });
     observer.observe(container, { childList: true, subtree: true, characterData: true });
-    // A new line length resizes the article without always resizing the container; watch both.
-    const resize = new ResizeObserver(run);
-    resize.observe(container);
-    const article = articleIn(container);
-    if (article) resize.observe(article);
     return () => {
       cancelAnimationFrame(frame);
       observer.disconnect();
