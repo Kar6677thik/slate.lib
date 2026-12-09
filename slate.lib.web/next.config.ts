@@ -16,6 +16,11 @@ const config: NextConfig = {
           },
         ],
       },
+      {
+        // Share pages and their files: a leaked link must never end up in a search index or archive.
+        source: "/s/:path*",
+        headers: [{ key: "X-Robots-Tag", value: "noindex, nofollow, noarchive" }],
+      },
     ];
   },
 };
