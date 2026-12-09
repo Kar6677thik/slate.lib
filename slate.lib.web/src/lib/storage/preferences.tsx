@@ -13,15 +13,33 @@ type Preferences = {
   wrap: boolean;
   mode: "write" | "preview" | "split";
   width: number;
+  readerSize: number;
 };
+/** Reader text sizes in px, and line lengths in px of the reading column. */
+export const readerSizes = [
+  [17, "Small"],
+  [20, "Default"],
+  [22, "Large"],
+  [24, "Extra large"],
+] as const;
+export const readerWidths = [
+  [640, "Narrow"],
+  [720, "Default"],
+  [860, "Wide"],
+] as const;
 const defaults: Preferences = {
   aiEnabled: true,
   fontSize: 15,
   lineNumbers: true,
   wrap: true,
   mode: "preview",
-  width: 780,
+  width: 720,
+  readerSize: 20,
 };
+/** Older builds stored free widths (680, 780, 1000); keep the reader close to what was chosen. */
+function nearestWidth(width: number) {
+  return readerWidths.reduce((best, [option]) => (Math.abs(option - width) < Math.abs(best - width) ? option : best), readerWidths[1][0] as number);
+}
 const Context = createContext<{
   prefs: Preferences;
   set: (patch: Partial<Preferences>) => void;
@@ -37,7 +55,8 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
         lineNumbers: p.lineNumbers !== false,
         wrap: p.wrap !== false,
         mode: ["write", "split"].includes(p.mode) ? p.mode : "preview",
-        width: Math.min(1100, Math.max(600, Number(p.width) || 780)),
+        width: nearestWidth(Number(p.width) || 720),
+        readerSize: Math.min(26, Math.max(14, Number(p.readerSize) || 20)),
       });
     } catch {}
   }, []);
@@ -61,6 +80,7 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
           {
             display: "contents",
             "--reader-width": prefs.width + "px",
+            "--reader-size": prefs.readerSize + "px",
           } as React.CSSProperties
         }
       >

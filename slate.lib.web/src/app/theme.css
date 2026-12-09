@@ -1,0 +1,512 @@
+/*
+ * Slate reader theme. Loaded last, so its tokens and rules win over the older layers.
+ * Dark is the default: a warm near-black for long reading. Light keeps the same structure on paper tones.
+ * Colour goes on links, focus and the one primary action; everything else is ink, grey and tone steps.
+ */
+:root {
+  --font-ui: var(--font-sans), Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-reading: var(--font-serif), Newsreader, Georgia, "Times New Roman", serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", ui-monospace, Consolas, monospace;
+
+  --bg: #fbfbf9;
+  --surface: #f4f3ef;
+  --surface-raised: #f8f7f4;
+  --surface-sunken: #efeee9;
+  --text: #1b1b19;
+  --text-reading: #262522;
+  --heading: #121210;
+  --muted: #5e5d58;
+  --border: #e3e1da;
+  --border-strong: #d2cfc6;
+  --accent: #1f5c4a;
+  --accent-soft: #e2ede8;
+  --hover: #ebe9e3;
+  --active: #e4e2db;
+  --danger: #a8402c;
+  --shadow: 0 18px 50px #1b1b1924;
+  color-scheme: light;
+}
+.dark {
+  --bg: #181817;
+  --surface: #131312;
+  --surface-raised: #1c1c1a;
+  --surface-sunken: #1f1f1d;
+  --text: #e6e3dc;
+  --text-reading: #d8d5ce;
+  --heading: #f2efe8;
+  --muted: #a3a09a;
+  --border: #2c2b29;
+  --border-strong: #3a3936;
+  --accent: #8cc7a9;
+  --accent-soft: #22302a;
+  --hover: #1f1f1d;
+  --active: #262522;
+  --danger: #ec917b;
+  --shadow: 0 24px 64px #0000008c;
+  color-scheme: dark;
+}
+
+body {
+  font-family: var(--font-ui);
+  background: var(--surface);
+}
+::selection {
+  background: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+:focus-visible {
+  outline-color: var(--accent);
+}
+
+/* ---------- Controls ---------- */
+.button {
+  border-radius: 6px;
+  font-weight: 500;
+}
+.button-primary,
+.dark .button-primary {
+  background: var(--text);
+  color: var(--bg);
+}
+.button-primary:hover:not(:disabled) {
+  background: var(--heading);
+}
+.button-outline {
+  background: transparent;
+  border-color: var(--border-strong);
+}
+input,
+textarea,
+select {
+  background: var(--surface-raised);
+  border-color: var(--border-strong);
+  border-radius: 6px;
+}
+kbd {
+  border-color: var(--border-strong);
+  color: var(--muted);
+  font-family: var(--font-ui);
+  font-size: 11px;
+}
+
+/* ---------- Shell ---------- */
+.app-shell,
+.shell-body {
+  background: var(--surface);
+}
+.document-column {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+.document-column > .workspace-main {
+  flex: 1;
+  min-height: 0;
+}
+.app-shell .workspace-topbar {
+  flex-basis: 44px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+}
+.app-shell .workspace-topbar .document-tab {
+  border-radius: 6px 6px 0 0;
+}
+.app-shell .workspace-topbar .document-tab.active {
+  background: var(--surface-raised);
+  border-color: var(--border);
+}
+.workspace-actions {
+  border-left-color: var(--border);
+}
+.search-trigger {
+  background: var(--surface-raised);
+  border-color: var(--border);
+  color: var(--muted);
+}
+.workspace-statusbar {
+  background: var(--surface);
+  border-top-color: var(--border);
+  font-size: 11px;
+}
+.server-dot {
+  background: var(--accent);
+}
+.pane-separator {
+  background: var(--border);
+}
+.activity-rail {
+  background: var(--surface);
+  border-right-color: var(--border);
+}
+.activity-button.active {
+  box-shadow: none;
+  background: var(--active);
+}
+
+/* The labelled sidebar: the product, its destinations, the library tree, then quick actions. */
+.sidebar {
+  background: var(--surface);
+  border-right: 0;
+}
+.sidebar-nav {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 14px 10px 10px;
+}
+.sidebar-brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 8px;
+  color: var(--text);
+}
+.sidebar-brand span {
+  font-family: var(--font-reading);
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.sidebar-nav-group,
+.sidebar-nav-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.sidebar-nav-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: left;
+}
+.sidebar-nav-item > span:not(.nav-badge) {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sidebar-nav-item:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.sidebar-nav-item.active,
+.sidebar-nav-item[data-state="open"] {
+  background: var(--active);
+  color: var(--text);
+}
+.sidebar-nav-item .nav-badge {
+  position: static;
+  margin-left: auto;
+  min-width: 0;
+  height: auto;
+  padding: 0;
+  background: none;
+  color: var(--accent);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.sidebar-nav-item kbd {
+  margin-left: auto;
+  border: 0;
+  padding: 0;
+  font-size: 11px;
+}
+.sidebar-library {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.sidebar-library > .explorer {
+  flex: 1;
+  min-height: 0;
+}
+.sidebar-nav-footer {
+  flex: 0 0 auto;
+  padding: 8px 10px 10px;
+}
+.sidebar > .sidebar-heading,
+.explorer-toolbar {
+  border-bottom: 0;
+}
+.explorer-toolbar .eyebrow {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.explorer-disclosure {
+  border-top: 0;
+}
+.explorer-disclosure summary {
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.tree-row {
+  min-height: 30px;
+  border-radius: 6px;
+}
+.tree-label {
+  font-size: 13px;
+  color: var(--muted);
+}
+.tree-row:hover {
+  background: var(--hover);
+}
+.tree-row:hover .tree-label {
+  color: var(--text);
+}
+.tree-row.selected {
+  background: var(--active);
+  box-shadow: none;
+}
+.tree-row.selected .tree-label {
+  color: var(--heading);
+  font-weight: 500;
+}
+
+/* ---------- Note toolbar ---------- */
+.editor-toolbar {
+  background: var(--bg);
+  border-bottom-color: transparent;
+}
+.mode-switch {
+  background: var(--surface-raised);
+  border-radius: 7px;
+}
+.mode-switch .active {
+  background: var(--active);
+  color: var(--text);
+  box-shadow: none;
+}
+.toolbar-path {
+  color: var(--muted);
+}
+.reading-settings-trigger {
+  min-width: 32px;
+  height: 32px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-reading);
+  font-size: 16px;
+}
+.reading-settings-trigger:hover,
+.reading-settings-trigger[data-state="open"] {
+  background: var(--hover);
+}
+.reading-settings [role="menuitemradio"] {
+  padding-left: 30px;
+  position: relative;
+}
+.menu-check {
+  position: absolute;
+  left: 10px;
+  color: var(--accent);
+}
+
+/* ---------- The reader ---------- */
+.reader-scroll {
+  background: var(--bg);
+}
+.reader-title {
+  max-width: calc(var(--reader-width) + 88px);
+  padding: 56px 44px 0;
+}
+.reader-title h1 {
+  font-family: var(--font-reading);
+  font-size: clamp(32px, 4vw, 46px);
+  font-weight: 500;
+  line-height: 1.08;
+  letter-spacing: -0.02em;
+  color: var(--heading);
+}
+.reader-meta {
+  margin: 14px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.reader-title + .markdown,
+.commentable > .markdown {
+  padding-top: 32px;
+}
+.markdown {
+  max-width: calc(var(--reader-width) + 88px);
+  padding-left: 44px;
+  padding-right: 44px;
+  font-family: var(--font-reading);
+  font-size: var(--reader-size, 20px);
+  line-height: 1.7;
+  color: var(--text-reading);
+}
+.markdown :is(h1, h2, h3, h4, h5, h6) {
+  font-family: var(--font-reading);
+  color: var(--heading);
+  letter-spacing: -0.01em;
+  line-height: 1.25;
+}
+.markdown h1 {
+  font-size: 1.6em;
+  font-weight: 500;
+}
+.markdown h2 {
+  margin-top: 2em;
+  font-size: 1.3em;
+  font-weight: 600;
+}
+.markdown h3 {
+  margin-top: 1.6em;
+  font-size: 1.1em;
+  font-weight: 600;
+}
+.markdown p,
+.markdown ul,
+.markdown ol {
+  margin-bottom: 1.1em;
+}
+.markdown a {
+  color: var(--accent);
+  text-decoration: none;
+}
+.markdown a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.markdown blockquote {
+  border-left: 2px solid var(--border-strong);
+  background: transparent;
+  color: var(--muted);
+}
+.markdown code {
+  font-family: var(--font-mono);
+  font-size: 0.78em;
+  background: var(--surface-sunken);
+  border-radius: 4px;
+}
+.markdown pre,
+.markdown .code-block {
+  background: var(--surface-sunken);
+  border: 0;
+  border-radius: 6px;
+  font-size: 13.5px;
+  line-height: 1.6;
+}
+.markdown pre code {
+  font-size: inherit;
+  background: transparent;
+}
+.markdown table,
+.markdown .katex-display,
+.markdown figure figcaption {
+  font-family: var(--font-ui);
+}
+.markdown table {
+  font-size: 14px;
+  line-height: 1.5;
+}
+.markdown th {
+  background: transparent;
+  color: var(--muted);
+  font-weight: 500;
+}
+.markdown th,
+.markdown td {
+  border-color: var(--border);
+}
+.markdown hr {
+  border-color: var(--border);
+}
+.markdown li::marker {
+  color: var(--muted);
+}
+
+/* Page titles of the library's own views share the reader's display face. */
+.home-header h1,
+.view-body > h1 {
+  font-family: var(--font-reading);
+  font-weight: 500;
+  letter-spacing: -0.015em;
+  color: var(--heading);
+}
+
+/* ---------- Details rail ---------- */
+.right-rail {
+  background: var(--surface-raised);
+  border-left: 0;
+}
+.rail-tabs {
+  background: var(--surface-raised);
+  border-bottom-color: var(--border);
+}
+.rail-tabs .active {
+  background: var(--active);
+  color: var(--text);
+  box-shadow: none;
+}
+.rail-content h3 {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.rail-link {
+  font-family: var(--font-reading);
+  font-size: 16px;
+  color: var(--text);
+}
+.rail-link small {
+  font-family: var(--font-ui);
+  font-size: 12px;
+  color: var(--muted);
+}
+.rail-link:hover {
+  background: var(--hover);
+}
+
+/* ---------- Floating surfaces ---------- */
+.modal,
+.item-menu,
+.tooltip {
+  background: var(--surface-raised);
+  border-color: var(--border);
+}
+.item-menu [role="menuitem"]:hover,
+.item-menu [role="menuitem"][data-highlighted],
+.item-menu [role="menuitemradio"][data-highlighted] {
+  background: var(--active);
+}
+.menu-label {
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+@media (max-width: 767px) {
+  .reader-title {
+    padding: 28px 20px 0;
+  }
+  .markdown {
+    padding-left: 20px;
+    padding-right: 20px;
+    font-size: calc(var(--reader-size, 20px) - 2px);
+  }
+}

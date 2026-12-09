@@ -1,6 +1,6 @@
 "use client";
 import { useState, useEffect } from "react";
-import { usePreferences } from "@/lib/storage/preferences";
+import { usePreferences, readerWidths } from "@/lib/storage/preferences";
 import { drafts } from "@/lib/storage/drafts";
 export function PreferencesForm() {
   const { prefs, set } = usePreferences();
@@ -28,14 +28,16 @@ export function PreferencesForm() {
         </select>
       </label>
       <label>
-        Reading width
+        Line length
         <select
           value={prefs.width}
           onChange={(e) => set({ width: Number(e.target.value) })}
         >
-          <option value={680}>Narrow</option>
-          <option value={780}>Comfortable</option>
-          <option value={1000}>Wide</option>
+          {readerWidths.map(([width, label]) => (
+            <option key={width} value={width}>
+              {label}
+            </option>
+          ))}
         </select>
       </label>
       <label>
