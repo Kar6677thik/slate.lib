@@ -40,9 +40,13 @@ export function useShortcuts() {
       const { active, tabs } = latest.current;
       if (!active) return null;
       const hop = landed.current;
-      if (hop && (active === hop.id || (active === hop.from && !hop.shown))) return { id: hop.id, path: hop.path };
+      // The workspace has not caught up with the note a press opened yet.
+      if (hop && !hop.shown && active === hop.from) return { id: hop.id, path: hop.path };
+      // The workspace's own path wins as soon as it has one (it follows renames and moves).
       const tab = tabs.find((t) => t.id === active);
-      return tab?.path ? { id: active, path: tab.path } : null;
+      if (tab?.path) return { id: active, path: tab.path };
+      // The opened note is showing but still loading its path.
+      return hop && active === hop.id ? { id: hop.id, path: hop.path } : null;
     };
     const step = (direction: 1 | -1) => {
       queue.current = queue.current.then(async () => {
