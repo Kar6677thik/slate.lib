@@ -11,6 +11,8 @@ metadata:
 data:
   SLATE_ALLOWED_SERVERS: "https://megatron.tailf67d61.ts.net,https://lib.karthiksurkanti.in"
   SLATE_UPSTREAM_URL: "http://slate.slate.svc.cluster.local:8080"
+  # The API's share-only listener, read by the public /s/{token} pages. Remove it to turn sharing off.
+  SLATE_SHARE_UPSTREAM_URL: "http://slate.slate.svc.cluster.local:8081"
   SLATE_PUBLIC_ORIGIN: "https://lib.karthiksurkanti.in"
 ---
 apiVersion: apps/v1

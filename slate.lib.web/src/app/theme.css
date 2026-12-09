@@ -511,6 +511,44 @@ kbd {
   }
 }
 
+/* Public share page */
+.shared-page { min-height: 100dvh; display: flex; flex-direction: column; background: var(--bg); color: var(--text); font-family: var(--font-ui); }
+.shared-header, .shared-footer { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; padding: 16px clamp(16px, 4vw, 40px); }
+.shared-brand { display: flex; align-items: baseline; gap: 10px; }
+.shared-brand strong { font-family: var(--font-reading); font-size: 19px; font-weight: 600; color: var(--heading); }
+.shared-brand span, .shared-footer { color: var(--muted); font-size: 13px; }
+.shared-footer { font-size: 12px; }
+.shared-tools { display: flex; align-items: center; gap: 6px; }
+.shared-body { flex: 1 1 auto; width: 100%; box-sizing: border-box; max-width: calc(var(--reader-width, 720px) + 40px); margin: 0 auto; padding: clamp(32px, 7vw, 64px) 20px 80px; }
+.shared-body .markdown { padding-inline: 0; max-width: none; }
+.shared-body .reader-title { padding: 0; margin: 0 0 8px; max-width: none; }
+.shared-body .markdown img { max-width: 100%; height: auto; border-radius: 6px; }
+.shared-note-ref { border-bottom: 1px dotted var(--border-strong); }
+.shared-closed { justify-content: center; align-items: center; text-align: center; padding: 24px 16px; }
+.shared-closed h1 { font-family: var(--font-reading); font-weight: 500; font-size: clamp(28px, 4vw, 38px); color: var(--heading); margin: 0 0 12px; }
+.shared-closed p { color: var(--muted); max-width: 46ch; margin: 0; }
+
+/* Share dialog */
+.share-dialog { display: grid; gap: 18px; }
+.share-address { display: flex; gap: 8px; }
+.share-address input { flex: 1 1 auto; min-width: 0; font-family: var(--font-mono); font-size: 13px; }
+.share-created p { margin: 8px 0 0; font-size: 13px; }
+.share-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto; gap: 10px; align-items: end; }
+.share-form label { display: grid; gap: 6px; font-size: 13px; color: var(--muted); }
+.share-list h3 { font-size: 13px; font-weight: 600; margin: 0 0 8px; color: var(--muted); }
+.share-list ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.share-list li { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--border); }
+.share-list li div { display: grid; gap: 2px; min-width: 0; }
+.share-list small { color: var(--muted); font-size: 12px; }
+.share-list p { margin: 0; font-size: 13px; }
+@media (max-width: 640px) {
+  .shared-header { flex-wrap: nowrap; }
+  .shared-brand span { display: none; }
+  .shared-body .markdown { padding-inline: 0; }
+  .share-form { grid-template-columns: 1fr; }
+  .share-address { flex-direction: column; }
+}
+
 /* The top bar lives in the document pane, which can be far narrower than the viewport. */
 .document-column { container: document / inline-size; }
 @container document (max-width: 620px) {

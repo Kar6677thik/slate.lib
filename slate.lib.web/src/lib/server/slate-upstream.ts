@@ -23,7 +23,7 @@ export function trustedPublicOrigin(request: Request) {
   return url.origin;
 }
 
-function approvedServers() {
+export function approvedServers() {
   return (process.env.SLATE_ALLOWED_SERVERS ?? process.env.NEXT_PUBLIC_SLATE_DEFAULT_SERVER ?? "http://localhost:5080")
     .split(",")
     .map((value) => { try { return normalizeServer(value); } catch { return ""; } });

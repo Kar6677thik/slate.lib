@@ -38,6 +38,9 @@ import {
   type CommentAnchor,
   type CommentInboxPage,
   type NotificationPage,
+  type NoteShare,
+  type CreatedNoteShare,
+  type NoteShareListing,
 } from "./contracts";
 export function normalizeServer(value: string) {
   const url = new URL(value.trim());
@@ -568,6 +571,18 @@ export class SlateApi {
   }
   deleteComment(noteId: string, threadId: string, commentId: string) {
     return this.post<void>(`v1/notes/${noteId}/comments/${threadId}/comments/${commentId}/delete`);
+  }
+  shares(noteId: string, signal?: AbortSignal) {
+    return this.request<NoteShare[]>(`v1/notes/${noteId}/shares`, {}, signal);
+  }
+  allShares(signal?: AbortSignal) {
+    return this.request<NoteShareListing[]>("v1/shares", {}, signal);
+  }
+  createShare(noteId: string, request: { expiresInDays: number | null; label: string | null }) {
+    return this.post<CreatedNoteShare>(`v1/notes/${noteId}/shares`, request);
+  }
+  revokeShare(noteId: string, shareId: string) {
+    return this.request<void>(`v1/notes/${noteId}/shares/${shareId}`, { method: "DELETE" });
   }
   async upload(file: File, id = crypto.randomUUID()) {
     const hash = Array.from(
