@@ -547,6 +547,8 @@ kbd {
   .shared-body .markdown { padding-inline: 0; }
   .share-form { grid-template-columns: 1fr; }
   .share-address { flex-direction: column; }
+}
+
 /* The top bar lives in the document pane, which can be far narrower than the viewport. */
 .document-column { container: document / inline-size; }
 @container document (max-width: 620px) {
