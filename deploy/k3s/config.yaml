@@ -7,6 +7,9 @@ data:
   ASPNETCORE_ENVIRONMENT: Production
   # 8081 is the share listener: it answers only GET/HEAD of /v1/shared/... without a device token, for slate-web's /s pages.
   ASPNETCORE_URLS: http://+:8080;http://+:8081
+  # appsettings.Production.json sets Urls to 8080 only, and app settings beat ASPNETCORE_-prefixed host settings;
+  # the unprefixed variable is what actually binds both ports.
+  URLS: http://+:8080;http://+:8081
   Sharing__Port: "8081"
   # Megatron's k3s pod CIDR: permits Tailscale Serve's node-local proxy hop to assert HTTPS.
   # Keep this scoped to the actual cluster network; never use unrestricted forwarded-header trust.

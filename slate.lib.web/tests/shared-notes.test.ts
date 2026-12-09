@@ -1,8 +1,8 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from "vitest";
-import { isAllowedPath, DELETE } from "@/app/api/slate/[...path]/route";
+import { isAllowedPath, DELETE, POST } from "@/app/api/slate/[...path]/route";
 import { GET as asset } from "@/app/s/[token]/assets/[id]/route";
-import { readSharedNote, shareUpstream } from "@/lib/server/shared-notes";
+import { readSharedNote, shareUpstream, sharingAvailable } from "@/lib/server/shared-notes";
 
 const token = "A".repeat(43);
 const id = "11111111-2222-4333-8444-555555555555";
@@ -57,4 +57,31 @@ it("tells a closed link from an unreachable Slate", async () => {
   expect(await readSharedNote("C".repeat(43))).toEqual({ state: "unavailable" });
   vi.stubGlobal("fetch", vi.fn(async () => Response.json({ title: "T", markdown: "x", expiresAt: null })));
   expect(await readSharedNote("D".repeat(43))).toEqual({ state: "open", note: { title: "T", markdown: "x", expiresAt: null } });
+});
+
+it("makes links only when this web server can open them", async () => {
+  expect(sharingAvailable()).toBe(false);
+  vi.stubEnv("SLATE_SHARE_UPSTREAM_URL", "http://slate-api:8081");
+  vi.stubEnv("SLATE_ALLOWED_SERVERS", "https://a.example,https://b.example");
+  expect(sharingAvailable()).toBe(false); // two backends, one share reader
+  vi.stubEnv("SLATE_UPSTREAM_URL", "http://slate-api:8080");
+  expect(sharingAvailable()).toBe(true); // both names reach the same API
+  vi.stubEnv("SLATE_UPSTREAM_URL", "");
+  vi.stubEnv("SLATE_ALLOWED_SERVERS", "https://a.example");
+  expect(sharingAvailable()).toBe(true);
+
+  vi.stubEnv("SLATE_SHARE_UPSTREAM_URL", "");
+  const fetch = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  const path = `v1/notes/${id}/shares`;
+  const response = await POST(
+    new Request("https://web.example/api/slate/" + path, {
+      method: "POST",
+      headers: { "X-Slate-Server": "https://a.example", Authorization: "Bearer test", "Content-Type": "application/json" },
+      body: "{}",
+    }),
+    { params: Promise.resolve({ path: path.split("/") }) },
+  );
+  expect(response.status).toBe(503);
+  expect(fetch).not.toHaveBeenCalled();
 });

@@ -21,7 +21,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ toke
   if (!response) return closed();
   if (!response.ok) return closed(response.status === 404 ? 404 : response.status === 429 ? 429 : 502);
   const headers = new Headers({
-    "Cache-Control": "private, max-age=300",
+    "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
     "X-Robots-Tag": "noindex, nofollow",
     // Files open as files, never as pages that could run script on this origin.

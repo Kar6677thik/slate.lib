@@ -1,4 +1,5 @@
 import { resolveSlateUpstream, upstreamHeaders, type SlateUpstream } from "@/lib/server/slate-upstream";
+import { sharingAvailable } from "@/lib/server/shared-notes";
 export const dynamic = "force-dynamic";
 const allowedPaths = [
   /^v1\/status$/,
@@ -51,6 +52,12 @@ async function proxy(
   }
   const path = (await params).path.join("/");
   if (!isAllowedPath(path)) return fail(404);
+  // A link this web server could not open is never made: no share reader, or more than one backend behind it.
+  if (request.method === "POST" && /^v1\/notes\/[a-f0-9-]{36}\/shares$/.test(path) && !sharingAvailable())
+    return Response.json(
+      { error: "Sharing isn't set up on this web server." },
+      { status: 503, headers: { "Cache-Control": "no-store" } },
+    );
   const length = Number(request.headers.get("content-length") ?? 0);
   if (length > 26 * 1024 * 1024) return fail(413);
   let tooLarge = false;

@@ -1,5 +1,6 @@
 import { cache } from "react";
 import type { SharedNoteView } from "@/lib/api/contracts";
+import { approvedServers, trustedUpstream } from "@/lib/server/slate-upstream";
 
 /** Share tokens are 32 random bytes in unpadded base64url. Anything else is closed without asking Slate. */
 export const shareToken = /^[A-Za-z0-9_-]{43}$/;
@@ -13,6 +14,15 @@ export function shareUpstream() {
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash)
     throw new Error("Invalid SLATE_SHARE_UPSTREAM_URL");
   return url.href.replace(/\/+$/, "");
+}
+
+/**
+ * Whether links made now would open. The public pages read one share listener, so every server a browser may
+ * connect through has to be that same API: a single approved server, or all of them mapped to one internal upstream.
+ */
+export function sharingAvailable() {
+  if (!shareUpstream()) return false;
+  return !!trustedUpstream() || approvedServers().length === 1;
 }
 
 export async function fetchShared(path: string, init: RequestInit = {}) {

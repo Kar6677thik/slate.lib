@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy, Link2 } from "lucide-react";
 import type { CreatedNoteShare, Note, NoteShare } from "@/lib/api/contracts";
 import { useApi } from "@/lib/auth/context";
+import { ApiError } from "@/lib/api/client";
 import { Button } from "@/components/ui/button";
 import { ErrorMessage, Loading, Modal } from "@/components/common/primitives";
 
@@ -67,7 +68,11 @@ export function ShareDialog({ note, onClose }: { note: Pick<Note, "id" | "title"
   return (
     <Modal
       open
-      onClose={onClose}
+      // The link is shown only once; closing mid-request would make a link nobody can copy.
+      dismissible={!create.isPending}
+      onClose={() => {
+        if (!create.isPending) onClose();
+      }}
       title={`Share “${note.title}”`}
       description="People with the link get a read-only page. They can't see the rest of your library."
     >
@@ -110,7 +115,15 @@ export function ShareDialog({ note, onClose }: { note: Pick<Note, "id" | "title"
             {create.isPending ? "Making link…" : created ? "Make another link" : "Make link"}
           </Button>
         </form>
-        {create.error && <ErrorMessage error={create.error} />}
+        {create.error && (
+          <ErrorMessage
+            error={
+              create.error instanceof ApiError && create.error.status === 503
+                ? new Error("Sharing isn't set up on this web server, so links can't be made here.")
+                : create.error
+            }
+          />
+        )}
         <section className="share-list" aria-label="Active links">
           <h3>Active links</h3>
           {shares.isPending ? (

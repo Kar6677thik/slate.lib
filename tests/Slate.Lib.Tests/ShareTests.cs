@@ -156,7 +156,8 @@ public sealed class NoteShareApiTests
         var embedded = await assets.UploadAsync(Guid.NewGuid(), "diagram.png", "image/png", new MemoryStream(Png), Png.Length, null, CancellationToken.None);
         var other = await assets.UploadAsync(Guid.NewGuid(), "private.png", "image/png", new MemoryStream(Png), Png.Length, null, CancellationToken.None);
         var sharedId = Guid.NewGuid();
-        fixture.Write("Science/Shared.md", $"---\nid: {sharedId}\n---\n# Shared\n\n{AssetReferences.ForNote("Science/Shared.md", embedded)}\n");
+        // The other asset's id appears only as text, in front matter and code examples: neither publishes it.
+        fixture.Write("Science/Shared.md", $"---\nid: {sharedId}\ncover: asset://{other.Id}\n---\n# Shared\n\n{AssetReferences.ForNote("Science/Shared.md", embedded)}\n\n```\n![x](asset://{other.Id})\n```\n\n`asset://{other.Id}`\n");
         factory.Services.GetRequiredService<LibraryStore>().Refresh();
         var (_, token) = factory.Services.GetRequiredService<NoteShareStore>().Create(sharedId, new(null, null));
 
@@ -164,6 +165,8 @@ public sealed class NoteShareApiTests
         Assert.Equal(200, picture.Response.StatusCode);
         Assert.Equal("image/png", picture.Response.ContentType);
         Assert.Equal(404, (await OnShareListener(factory, $"/v1/shared/{token}/assets/{other.Id}")).Response.StatusCode);
+        Assert.Equal(200, (await OnShareListener(factory, $"/v1/shared/{token}/assets/{embedded.Id}", method: "HEAD")).Response.StatusCode);
+        Assert.Equal(200, (await OnShareListener(factory, $"/v1/shared/{token}", method: "HEAD")).Response.StatusCode);
         // Pictures do not count as visits.
         Assert.Equal(0, factory.Services.GetRequiredService<NoteShareStore>().List(sharedId)[0].Opens);
     }

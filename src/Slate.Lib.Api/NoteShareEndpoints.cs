@@ -65,18 +65,20 @@ public static class NoteShareEndpoints
             return listings;
         });
 
-        app.MapGet("/v1/shared/{token}", (LibraryStore library, NoteShareStore shares, string token) =>
+        string[] reads = [HttpMethods.Get, HttpMethods.Head];
+        app.MapMethods("/v1/shared/{token}", reads, (HttpContext context, LibraryStore library, NoteShareStore shares, string token) =>
         {
-            if (shares.Open(token, count: true) is not { } share || Read(library, share.NoteId) is not { } note) return Closed();
-            var body = NoteDocument.Parse(note.Markdown, note.Path, allowMissingId: true);
-            var text = note.Markdown.TrimStart('﻿')[body.HeaderEnd..].TrimStart('\r', '\n');
-            return Results.Ok(new SharedNoteView(note.Title, text, share.ExpiresAt));
+            // A HEAD probe (a link preview, a checker) is not a visit.
+            var count = HttpMethods.IsGet(context.Request.Method);
+            if (shares.Open(token, count) is not { } share || Read(library, share.NoteId) is not { } note) return Closed();
+            return Results.Ok(new SharedNoteView(note.Title, PublicBody(note), share.ExpiresAt));
         });
-        app.MapGet("/v1/shared/{token}/assets/{assetId:guid}", (LibraryStore library, NoteShareStore shares, AssetStore assets, string token, Guid assetId) =>
+        app.MapMethods("/v1/shared/{token}/assets/{assetId:guid}", reads, (LibraryStore library, NoteShareStore shares, AssetStore assets, string token, Guid assetId) =>
         {
-            // Only a picture or file the shared note itself embeds; any other asset id is as closed as a bad token.
+            // Only a picture or file the published body links or embeds. Asset ids that appear in front matter, code
+            // examples or raw HTML are text, not attachments, and stay as closed as a bad token.
             if (shares.Open(token, count: false) is not { } share || Read(library, share.NoteId) is not { } note
-                || !AssetReferences.Extract(note.Path, note.Markdown).Contains(assetId)) return Closed();
+                || !PublicAttachments(note).Contains(assetId)) return Closed();
             try
             {
                 var item = assets.Open(assetId);
@@ -84,6 +86,22 @@ public static class NoteShareEndpoints
             }
             catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException or InvalidDataException) { return Closed(); }
         });
+    }
+
+    /// <summary>The note's body as a reader sees it: everything after the front matter.</summary>
+    private static string PublicBody(LibraryNote note)
+    {
+        var document = NoteDocument.Parse(note.Markdown, note.Path, allowMissingId: true);
+        return note.Markdown.TrimStart('﻿')[document.HeaderEnd..].TrimStart('\r', '\n');
+    }
+
+    /// <summary>Attachments the published body actually links or shows, as Markdown links and images.</summary>
+    internal static HashSet<Guid> PublicAttachments(LibraryNote note)
+    {
+        var ids = new HashSet<Guid>();
+        foreach (var link in PortableNoteLinks.Extract(PublicBody(note)))
+            if (AssetReferences.TryParse(note.Path, link.Url, out var id)) ids.Add(id);
+        return ids;
     }
 
     private static LibraryNote? Read(LibraryStore library, Guid id)

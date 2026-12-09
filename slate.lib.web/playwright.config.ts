@@ -18,6 +18,7 @@ export default defineConfig({
     url: "http://127.0.0.1:3100",
     // The share upstream is a stand-in server that e2e/share.spec.ts starts on 3199.
     env: { PORT: "3100", SLATE_WEB_HOST: "127.0.0.1", SLATE_SHARE_UPSTREAM_URL: "http://127.0.0.1:3199" },
+    // A reused server must have been started with SLATE_SHARE_UPSTREAM_URL=http://127.0.0.1:3199 for e2e/share.spec.ts.
     reuseExistingServer: !process.env.CI,
     timeout: 60000,
   },
