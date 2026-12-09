@@ -49,3 +49,26 @@ test("Ctrl J opens Ask Slate, and J and K do nothing while typing", async ({ pag
   await page.getByLabel("Question", { exact: true }).fill("jk");
   await expect(page.getByLabel("Question", { exact: true })).toHaveValue("jk");
 });
+
+test("J pressed twice while the folder loads moves two notes, and a tab chosen meanwhile wins", async ({ page }) => {
+  const slate = await mockSlate(page);
+  for (const [id, title] of [["0000000b-0000-4000-8000-000000000000", "Build log"], ["0000000c-0000-4000-8000-000000000000", "Coding standards"]] as const)
+    slate.notes.set(id, { id, title, path: `Projects/${title}.md`, revision: '"r1"', markdown: `---\nid: ${id}\n---\n\n# ${title}\n\nText.\n` });
+  let delay = 0;
+  await page.route("**/api/slate/v1/library?*", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    await route.fallback();
+  });
+  await connect(page);
+  await openNote(page);
+  delay = 600;
+  await page.locator("body").press("j");
+  await page.locator("body").press("j");
+  await expect(page.locator(".reader-title h1")).toHaveText("Coding standards");
+
+  // Now choose another tab before K's lookup lands: the shortcut gives way.
+  await page.locator("body").press("k");
+  await page.getByRole("tab", { name: /Library architecture/ }).first().click();
+  await page.waitForTimeout(900);
+  await expect(page.locator(".reader-title h1")).toHaveText("Library architecture");
+});
