@@ -19,13 +19,17 @@ export function useShortcuts() {
   const api = useApi();
   const { prefs } = usePreferences();
   useEffect(() => {
+    // Each press takes a ticket; switching tabs or leaving re-renders this effect and voids every ticket.
+    let live = true;
+    let latest = 0;
     const step = async (direction: 1 | -1) => {
       const tab = w.tabs.find((t) => t.id === w.active);
       if (!tab) return;
+      const ticket = ++latest;
       try {
         const entries = await folderEntries((path, page) => api.list(path, page), folderOf(tab.path));
         const next = siblingNote(entries, tab.path, direction);
-        if (next?.id) w.open(next.id);
+        if (next?.id && live && ticket === latest) w.open(next.id);
       } catch {
         // Reading the folder failed: the shortcut does nothing rather than interrupt reading with an error.
       }
@@ -83,6 +87,9 @@ export function useShortcuts() {
       }
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      live = false;
+      window.removeEventListener("keydown", onKey);
+    };
   }, [api, executeById, prefs.aiEnabled, w]);
 }
