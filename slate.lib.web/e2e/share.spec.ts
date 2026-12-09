@@ -63,6 +63,8 @@ test("a reader sees only the note, with other notes as plain text and pictures t
   const image = page.getByRole("img", { name: "Diagram" });
   await expect(image).toHaveAttribute("src", `/s/${token}/assets/${picture}`);
   await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(1);
+  const file = await page.request.get(`/s/${token}/assets/${picture}`);
+  expect(file.headers()["x-robots-tag"]).toBe("noindex, nofollow, noarchive");
   await expect(page.getByText(/works until/)).toBeVisible();
   await expect(page.getByLabel("Server URL")).toHaveCount(0);
   // One visit is one read, even though the title and the page both need the note.

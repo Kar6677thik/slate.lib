@@ -3,7 +3,7 @@ import { assetIdPattern, fetchShared, shareToken } from "@/lib/server/shared-not
 export const dynamic = "force-dynamic";
 
 const closed = (status = 404) =>
-  new Response(null, { status, headers: { "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow" } });
+  new Response(null, { status, headers: { "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow, noarchive" } });
 
 /** An attachment the shared note embeds, streamed from the API's share listener. */
 export async function GET(request: Request, { params }: { params: Promise<{ token: string; id: string }> }) {
@@ -23,7 +23,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ toke
   const headers = new Headers({
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
-    "X-Robots-Tag": "noindex, nofollow",
+    "X-Robots-Tag": "noindex, nofollow, noarchive",
     // Files open as files, never as pages that could run script on this origin.
     "Content-Security-Policy": "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; sandbox",
   });
