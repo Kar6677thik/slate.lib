@@ -23,7 +23,10 @@ export function useShortcuts() {
   const latest = useRef(w);
   latest.current = w;
   const queue = useRef<Promise<void>>(Promise.resolve());
-  const landed = useRef<{ from: string; id: string; path: string } | null>(null);
+  const landed = useRef<{ from: string; id: string; path: string; shown: boolean } | null>(null);
+  // Once the workspace has shown the note a press opened, the hop has done its job: from then on the
+  // workspace's own active tab is the truth, so choosing the previous tab by hand is not mistaken for a lag.
+  if (landed.current && w.active === landed.current.id) landed.current.shown = true;
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -37,7 +40,7 @@ export function useShortcuts() {
       const { active, tabs } = latest.current;
       if (!active) return null;
       const hop = landed.current;
-      if (hop && (active === hop.id || active === hop.from)) return { id: hop.id, path: hop.path };
+      if (hop && (active === hop.id || (active === hop.from && !hop.shown))) return { id: hop.id, path: hop.path };
       const tab = tabs.find((t) => t.id === active);
       return tab?.path ? { id: active, path: tab.path } : null;
     };
@@ -50,7 +53,7 @@ export function useShortcuts() {
           const next = siblingNote(entries, start.path, direction);
           // The reader chose another tab, or left, while the folder loaded: that choice wins.
           if (!next?.id || !mounted.current || position()?.id !== start.id) return;
-          landed.current = { from: start.id, id: next.id, path: next.path };
+          landed.current = { from: start.id, id: next.id, path: next.path, shown: false };
           latest.current.open(next.id);
         } catch {
           // Reading the folder failed: the shortcut does nothing rather than interrupt reading with an error.
