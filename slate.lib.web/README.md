@@ -25,6 +25,8 @@ For a k3s deployment, `SLATE_UPSTREAM_URL` may map that approved HTTPS identity 
 
 When the web app is behind a reverse proxy, set `SLATE_PUBLIC_ORIGIN` to its exact public HTTPS origin. Browser writes and sync requests use it for strict same-origin checks instead of the container's internal request origin.
 
+Set `SLATE_SHARE_UPSTREAM_URL` to the API's share listener to turn on public share links; see docs/OPERATIONS.md.
+
 The Next server must be able to reach the backend, including private DNS and Tailscale routing. A browser being connected to Tailscale does not automatically give a container that connectivity. No CORS change to Slate is required: requests pass through the same-origin `/api/slate/` proxy.
 
 ## Build and verify

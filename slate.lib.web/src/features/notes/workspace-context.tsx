@@ -588,6 +588,10 @@ export function WorkspaceProvider({
     </Context.Provider>
   );
 }
+/** The workspace, or null outside it (a shared note's public page). */
+export function useOptionalWorkspace() {
+  return useContext(Context);
+}
 export function useWorkspace() {
   const v = useContext(Context);
   if (!v) throw new Error("Workspace missing");

@@ -10,6 +10,8 @@ const allowedPaths = [
   /^v1\/notes\/[a-f0-9-]{36}$/,
   /^v1\/notes\/[a-f0-9-]{36}\/(?:links|related|graph|restore|answer|append-preview|append-capture|wiki-export)$/,
   /^v1\/notes\/[a-f0-9-]{36}\/history(?:\/[a-f0-9]+)?$/,
+  /^v1\/notes\/[a-f0-9-]{36}\/shares(?:\/[a-f0-9-]{36})?$/,
+  /^v1\/shares$/,
   /^v1\/notes\/[a-f0-9-]{36}\/comments(?:\/[a-f0-9-]{36}\/(?:replies|status|visibility|comments\/[a-f0-9-]{36}\/delete))?$/,
   /^v1\/comments$/,
   /^v1\/notifications(?:\/(?:summary|read))?$/,
@@ -101,4 +103,4 @@ async function proxy(
     return fail(tooLarge ? 413 : 502);
   }
 }
-export { proxy as GET, proxy as POST, proxy as PUT };
+export { proxy as GET, proxy as POST, proxy as PUT, proxy as DELETE };

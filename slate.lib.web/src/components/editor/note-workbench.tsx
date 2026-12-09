@@ -35,6 +35,7 @@ import {
   Link2,
   Sparkles,
   MessageSquare,
+  Share2,
 } from "lucide-react";
 import type { EditorView } from "@codemirror/view";
 import type { Note } from "@/lib/api/contracts";
@@ -61,6 +62,7 @@ import { assetMarkdown } from "@/lib/markdown/assets";
 import { ItemMenu, type ItemMenuAction } from "@/components/library/item-menu";
 import type { Format } from "./codemirror";
 import { WikiExportDialog } from "@/components/links/wiki-export-dialog";
+import { ShareDialog } from "@/components/share/share-dialog";
 import { useCommandRuntime } from "@/features/commands/runtime";
 import { openAskSlate } from "@/components/ask/ask-slate";
 import { LinkOpportunityList } from "@/components/links/link-opportunities";
@@ -126,6 +128,7 @@ export function NoteWorkbench({ note }: { note: Note }) {
     [conflict, setConflict] = useState(false);
   const [answerOpen, setAnswerOpen] = useState(false);
   const [wikiExportOpen, setWikiExportOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
   const [linkPanelOpen, setLinkPanelOpen] = useState(false);
   const [answer, setAnswer] = useState("");
   const comments = useNoteComments(note.id);
@@ -556,6 +559,9 @@ export function NoteWorkbench({ note }: { note: Note }) {
               {waitingCount > 0 && <span className="comment-waiting-dot" aria-hidden />}
             </button>
           )}
+          <IconButton label="Share note" onClick={() => setShareOpen(true)}>
+            <Share2 size={16} />
+          </IconButton>
           {mode !== "write" && <ReadingSettings />}
           <ThemeToggle />
           <span className="save-status" aria-live="polite">
@@ -772,6 +778,7 @@ export function NoteWorkbench({ note }: { note: Note }) {
           </div>
         </form>
       </Modal>
+      {shareOpen && <ShareDialog note={note} onClose={() => setShareOpen(false)} />}
       {wikiExportOpen && (
         <WikiExportDialog
           note={note}

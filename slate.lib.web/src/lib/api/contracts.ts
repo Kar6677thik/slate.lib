@@ -339,3 +339,16 @@ export interface SlateNotification {
 }
 export interface NotificationItem { notification: SlateNotification; fromThisDevice: boolean; unread: boolean }
 export interface NotificationPage { items: NotificationItem[]; unread: number; total: number; nextPage: number | null }
+export interface NoteShare {
+  id: string;
+  noteId: string;
+  label?: string | null;
+  createdAt: string;
+  expiresAt?: string | null;
+  opens: number;
+  lastOpenedAt?: string | null;
+}
+/** The link's address is only ever returned here, once; Slate keeps just a hash of it. */
+export interface CreatedNoteShare { share: NoteShare; url: string }
+export interface NoteShareListing { share: NoteShare; title: string; path: string }
+export interface SharedNoteView { title: string; markdown: string; expiresAt?: string | null }

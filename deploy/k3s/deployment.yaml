@@ -30,6 +30,8 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+            - name: share
+              containerPort: 8081
           envFrom:
             - configMapRef:
                 name: slate-config
@@ -104,6 +106,9 @@ spec:
     - name: http
       port: 8080
       targetPort: http
+    - name: share
+      port: 8081
+      targetPort: share
 ---
 # Ingress allowlist for the API. Egress stays open for now. Node-originated traffic (tailscale serve, kubelet probes)
 # reaches pods from the node's cni0 address, 10.42.0.1 on k3s.
@@ -150,3 +155,14 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
+    # The share listener: only slate-web, which renders the public /s pages, may reach it.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: slate-web
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: slate-web
+      ports:
+        - protocol: TCP
+          port: 8081

@@ -46,6 +46,8 @@ export async function mockSlate(page: Page, options: { generationEnabled?: boole
   const askRequests: { question: string; policy: "strict" | "general"; scope: { kind: string; noteId?: string; noteIds?: string[]; path?: string; selectedText?: string } }[] = [];
   const projectRequests: { action: string; path: string; kind?: string; refresh?: boolean }[] = [];
   const evolutionRequests: Array<{ action: string; scope: { kind: string; topic?: string; path?: string; noteId?: string; noteIds?: string[] }; refresh?: boolean }> = [];
+  // Share links per note, as /v1/notes/{id}/shares lists them.
+  const shares = new Map<string, { id: string; noteId: string; label: string | null; createdAt: string; expiresAt: string | null; opens: number; lastOpenedAt: string | null }[]>();
   // Comment threads per note, mirroring the canonical /v1/notes/{id}/comments contract.
   const comments = new Map<string, Array<Record<string, unknown> & { id: string; status: string; comments: Array<Record<string, unknown>> }>>();
   const threadView = (thread: { status: string; comments: Array<Record<string, unknown>>; anchor?: unknown }) => ({
@@ -478,6 +480,22 @@ export async function mockSlate(page: Page, options: { generationEnabled?: boole
       notes.set(id, note);
       return respond(note, 201);
     }
+    const sharePath = path.match(/^v1\/notes\/([a-f0-9-]{36})\/shares(?:\/([a-f0-9-]{36}))?$/);
+    if (sharePath) {
+      const [, noteId, shareId] = sharePath;
+      const list = shares.get(noteId) ?? [];
+      if (method === "GET" && !shareId) return respond(list);
+      if (method === "POST" && !shareId) {
+        const share = { id: crypto.randomUUID(), noteId, label: (body.label as string | null) ?? null, createdAt: new Date().toISOString(), expiresAt: body.expiresInDays ? new Date(Date.now() + Number(body.expiresInDays) * 86400000).toISOString() : null, opens: 0, lastOpenedAt: null };
+        shares.set(noteId, [share, ...list]);
+        return respond({ share, url: "/s/" + "T".repeat(43) }, 201);
+      }
+      if (method === "DELETE" && shareId && list.some((share) => share.id === shareId)) {
+        shares.set(noteId, list.filter((share) => share.id !== shareId));
+        return route.fulfill({ status: 204 });
+      }
+      return respond({}, 404);
+    }
     if (path === "v1/notes" && method === "POST") {
       const id = String(body.id ?? crypto.randomUUID());
       let name = String(body.name);
@@ -768,6 +786,7 @@ export async function mockSlate(page: Page, options: { generationEnabled?: boole
   });
   return {
     notes,
+    shares,
     folders,
     comments,
     notifications,

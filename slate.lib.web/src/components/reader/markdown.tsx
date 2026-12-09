@@ -14,7 +14,7 @@ import { slateMarkdown, headingSlug } from "@/lib/markdown/slate-markdown";
 import { useOptionalApi } from "@/lib/auth/context";
 import { resolveNoteHref } from "@/lib/markdown/links";
 import { normalizeMathDelimiters } from "@/lib/markdown/math";
-import { useWorkspace } from "@/features/notes/workspace-context";
+import { useOptionalWorkspace } from "@/features/notes/workspace-context";
 import type { Links } from "@/lib/api/contracts";
 import { IconButton } from "@/components/common/primitives";
 const Diagram = dynamic(() => import("./diagram"), { ssr: false });
@@ -27,7 +27,13 @@ export type MarkdownProps = {
   path?: string;
   /** Called with the source offset of a task list item whose checkbox the reader clicked. */
   onToggleTask?: (offset: number) => void;
+  /**
+   * The token of a public share link. The note then renders on its own: links to other notes become plain text,
+   * and embedded files load through the link instead of the owner's session.
+   */
+  shared?: string;
 };
+const outward = /^(?:https?:|mailto:|#)/i;
 function plain(children: ReactNode): string {
   return Children.toArray(children)
     .map((c) =>
@@ -87,14 +93,17 @@ export function MarkdownBody({
   title,
   path,
   onToggleTask,
+  shared,
   remarkExtras = [],
   rehypeExtras = [],
 }: MarkdownProps & {
   remarkExtras?: PluggableList;
   rehypeExtras?: PluggableList;
 }) {
-  const w = useWorkspace();
-  const api = useOptionalApi();
+  const w = useOptionalWorkspace();
+  const signedIn = useOptionalApi();
+  const api = shared ? null : signedIn;
+  const sharedAsset = (id: string) => `/s/${encodeURIComponent(shared!)}/assets/${id}`;
   const seen = new Map<string, number>();
   function heading(level: 1 | 2 | 3 | 4 | 5 | 6, children: ReactNode) {
     const base = headingSlug(plain(children));
@@ -185,7 +194,16 @@ export function MarkdownBody({
           pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
           a: ({ children, href }) => {
             const id = assetId(href);
+            if (id && shared)
+              return (
+                <a href={sharedAsset(id)} target="_blank" rel="noopener noreferrer">
+                  {children}
+                </a>
+              );
             if (id) return <AssetView id={id} label={plain(children)} />;
+            // A shared page can't open the owner's other notes, so those links read as plain text.
+            if (shared && !outward.test(href ?? ""))
+              return <span className="shared-note-ref">{children}</span>;
             const wiki = href?.startsWith("/__slate/wiki?");
             const target = wiki
               ? new URL(href!, "https://slate.invalid").searchParams.get(
@@ -199,7 +217,7 @@ export function MarkdownBody({
                 l.raw === `[[${target}]]` ||
                 l.target + (l.heading ? "#" + l.heading : "") === target,
             );
-            if (wiki || link) {
+            if (w && (wiki || link)) {
               const byIdTarget = /^id:[0-9a-f-]{36}(?:#.*)?$/i.test(target ?? "");
               return (
                 <button
@@ -230,7 +248,7 @@ export function MarkdownBody({
             }
             // Relative links to other notes open inside Slate, even before (or without) the server's link index.
             const local = path && api ? resolveNoteHref(path, href) : null;
-            if (local && api)
+            if (local && api && w)
               return (
                 <button
                   className="wiki-link"
@@ -260,6 +278,8 @@ export function MarkdownBody({
           },
           img: ({ alt, src }) => {
             const id = assetId(typeof src === "string" ? src : undefined);
+            if (id && shared)
+              return <img src={sharedAsset(id)} alt={alt ?? ""} loading="lazy" />;
             return id ? (
               <AssetView id={id} label={alt ?? "Image"} image />
             ) : (

@@ -23,6 +23,7 @@ import type { AskSource, AskTurn } from "@/lib/intelligence/ask-types";
 
 vi.mock("@/features/notes/workspace-context", () => ({
   useWorkspace: () => ({ open: vi.fn(), setQuery: vi.fn(), navigate: vi.fn() }),
+  useOptionalWorkspace: () => ({ open: vi.fn(), setQuery: vi.fn(), navigate: vi.fn() }),
 }));
 
 const source = (overrides: Partial<SourceCandidate> = {}): SourceCandidate => ({

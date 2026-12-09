@@ -105,6 +105,9 @@ builder.Services.AddSingleton<LibraryStore>();
 builder.Services.AddSingleton(_ => new NotificationStore(Path.Combine(stateRoot, "notifications.json")));
 builder.Services.AddSingleton(provider => new NoteCommentStore(provider.GetRequiredService<LibraryPaths>(), provider.GetRequiredService<LibraryStore>(), provider.GetRequiredService<GitSyncService>()));
 builder.Services.AddSingleton(tokens);
+builder.Services.AddSingleton(_ => new NoteShareStore(Path.Combine(stateRoot, "shares.json")));
+// The port of the share listener: unauthenticated, read-only, and serving share routes only. Unset: no share links open.
+var sharePort = builder.Configuration.GetValue<int?>("Sharing:Port");
 builder.Services.AddSingleton(new OperationalHealth(paths.Root, assetRoot, authenticationFile, backupStatusFile));
 builder.Services.AddSingleton(Microsoft.Extensions.Options.Options.Create(updateOptions));
 builder.Services.AddSingleton<UpdateCatalog>();
@@ -138,6 +141,24 @@ app.Use(async (context, next) =>
     context.Response.Headers.XContentTypeOptions = "nosniff";
     try
     {
+        // The share listener answers GET and HEAD of share routes and nothing else; share routes exist only there.
+        var onShareListener = NoteShareEndpoints.OnShareListener(context, sharePort);
+        if (onShareListener || NoteShareEndpoints.IsSharedPath(context.Request.Path))
+        {
+            if (!onShareListener || !NoteShareEndpoints.IsSharedPath(context.Request.Path) || !(HttpMethods.IsGet(context.Request.Method) || HttpMethods.IsHead(context.Request.Method)))
+            {
+                await Results.NotFound().ExecuteAsync(context); return;
+            }
+            using var lease = NoteShareEndpoints.Readers.AttemptAcquire();
+            if (!lease.IsAcquired)
+            {
+                context.Response.Headers.RetryAfter = "60";
+                await Results.Problem("Too many requests for shared notes. Try again in a minute.", statusCode: 429).ExecuteAsync(context); return;
+            }
+            context.Response.Headers["X-Robots-Tag"] = NoteShareEndpoints.NoIndex;
+            context.Response.Headers["Referrer-Policy"] = "no-referrer";
+            await next(context); return;
+        }
         if (context.Request.Path.StartsWithSegments("/health")) { await next(context); return; }
         if (!context.Request.IsHttps && context.Connection.RemoteIpAddress is { } remote && !IPAddress.IsLoopback(remote))
         {
@@ -172,6 +193,7 @@ app.Use(async (context, next) =>
     }
 });
 
+app.MapNoteShares();
 app.MapGet("/health/live", (OperationalHealth health) => Results.Ok(new { status = "Healthy", version = health.Version }));
 app.MapGet("/health/ready", (OperationalHealth health) =>
 {
