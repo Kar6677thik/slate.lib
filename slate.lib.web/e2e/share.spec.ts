@@ -54,6 +54,7 @@ test("the owner makes a link, sees it once, and stops sharing", async ({ page })
 test("a reader sees only the note, with other notes as plain text and pictures through the link", async ({ page }) => {
   const response = await page.goto(`/s/${token}`);
   expect(response?.status()).toBe(200);
+  expect(response?.headers()["x-robots-tag"]).toBe("noindex, nofollow, noarchive");
   await expect(page.getByRole("heading", { name: "Raft leader election", level: 1 })).toBeVisible();
   await expect(page.locator('meta[name="robots"]')).toHaveAttribute("content", /noindex/);
   await expect(page.locator(".shared-note-ref", { hasText: "Log replication" })).toBeVisible();
