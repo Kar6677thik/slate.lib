@@ -97,6 +97,16 @@ const aiDestinations = [
   ["knowledge-gaps", CircleHelp, "Knowledge Gaps"],
 ] as const;
 
+/** The product mark: a slate tablet with two ruled lines. */
+function SlateMark() {
+  return (
+    <svg width="20" height="20" viewBox="0 0 22 22" aria-hidden="true" className="slate-mark">
+      <rect x="2" y="3" width="18" height="16" rx="2" fill="currentColor" />
+      <path d="M6 8h10M6 11.5h7" stroke="var(--surface)" strokeWidth="1.6" strokeLinecap="round" />
+    </svg>
+  );
+}
+
 function serverLabel(server?: string) {
   if (!server) return "Slate";
   try {
@@ -142,7 +152,7 @@ export function Shell({
   const navLabel = (key: string, label: string) =>
     key === "notifications" && unread > 0 ? `${label}, ${unread} unread` : label;
   const { prefs, set } = usePreferences();
-  const { theme, setTheme } = useTheme();
+  const { theme, resolvedTheme, setTheme } = useTheme();
   const auth = useAuth();
   const desktop = useMedia("(min-width: 768px)"),
     wide = useMedia("(min-width: 1100px)");
@@ -178,18 +188,30 @@ export function Shell({
     [desktop, register, wide],
   );
 
-  const aiMenu = prefs.aiEnabled && (
+  const aiActive = intelligenceDestinations.includes(nav) && !w.active;
+  const aiMenu = (labelled = false) => prefs.aiEnabled && (
     <Menu.Root>
       <Menu.Trigger asChild>
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label="AI tools"
-          title="AI tools"
-          className={`activity-button ${intelligenceDestinations.includes(nav) && !w.active ? "active" : ""}`}
-        >
-          <BrainCircuit size={18} />
-        </Button>
+        {labelled ? (
+          <button
+            type="button"
+            aria-label="AI tools"
+            className={`sidebar-nav-item ${aiActive ? "active" : ""}`}
+          >
+            <BrainCircuit size={16} />
+            <span>AI tools</span>
+          </button>
+        ) : (
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label="AI tools"
+            title="AI tools"
+            className={`activity-button ${aiActive ? "active" : ""}`}
+          >
+            <BrainCircuit size={18} />
+          </Button>
+        )}
       </Menu.Trigger>
       <Menu.Portal>
         <Menu.Content
@@ -255,7 +277,7 @@ export function Shell({
           )}
           <Menu.Separator />
           <Menu.Item
-            onSelect={() => setTheme(theme === "dark" ? "light" : "dark")}
+            onSelect={() => setTheme(resolvedTheme === "dark" ? "light" : "dark")}
           >
             <Sun size={16} />
             Change theme
@@ -270,64 +292,8 @@ export function Shell({
   );
   return (
     <div className="app-shell">
-      <header
-        className="workspace-topbar"
-        aria-label="Workspace tabs and actions"
-      >
-        <IconButton
-          label="Toggle library"
-          aria-expanded={desktop ? left : mobileLeft}
-          onClick={() =>
-            desktop ? setLeft((v) => !v) : setMobileLeft((v) => !v)
-          }
-        >
-          <PanelLeft size={17} />
-        </IconButton>
-        <Tabs />
-        <IconButton label="New note" onClick={onNew}>
-          <Plus size={18} />
-        </IconButton>
-        <div className="workspace-actions">
-          <button
-            className="search-trigger"
-            aria-label="Search your library"
-            title="Search notes and commands (Ctrl K)"
-            onClick={onSearch}
-          >
-            <Search size={15} />
-            <span className="search-trigger-label">Search</span>
-            <kbd>Ctrl K</kbd>
-          </button>
-          <button
-            className="ai-switch"
-            role="switch"
-            aria-label="AI features"
-            aria-checked={prefs.aiEnabled}
-            onClick={() => set({ aiEnabled: !prefs.aiEnabled })}
-            title="Show or hide AI tools in this browser"
-          >
-            <span>AI</span>
-            <span className="switch-track" aria-hidden="true">
-              <span />
-            </span>
-          </button>
-          {w.active && (
-            <IconButton
-              label="Toggle details"
-              aria-expanded={wide ? right : mobileRight}
-              className={(wide ? right : mobileRight) ? "active" : ""}
-              onClick={() =>
-                wide ? setRight((v) => !v) : setMobileRight((v) => !v)
-              }
-            >
-              <PanelRight size={17} />
-            </IconButton>
-          )}
-          {moreMenu}
-        </div>
-      </header>
       <div className="shell-body">
-        {desktop && (
+        {desktop && !left && (
           <nav className="activity-rail" aria-label="Workspace destinations">
             <div className="activity-main">
               {coreDestinations.map(([key, Icon, label]) => (
@@ -341,7 +307,7 @@ export function Shell({
                   {badge(key)}
                 </IconButton>
               ))}
-              {aiMenu}
+              {aiMenu()}
             </div>
             <div className="activity-bottom">
               <IconButton
@@ -375,14 +341,106 @@ export function Shell({
                 maxSize="35%"
               >
                 <aside className="sidebar" aria-label="Library navigation">
-                  {sidebar}
+                  <nav className="sidebar-nav" aria-label="Workspace destinations">
+                    <div className="sidebar-brand">
+                      <SlateMark />
+                      <span>Slate</span>
+                    </div>
+                    <div className="sidebar-nav-group">
+                      {coreDestinations.map(([key, Icon, label]) => (
+                        <button
+                          key={key}
+                          type="button"
+                          aria-label={navLabel(key, label)}
+                          aria-current={nav === key && !w.active ? "page" : undefined}
+                          className={`sidebar-nav-item ${nav === key && !w.active ? "active" : ""}`}
+                          onClick={() => onNav(key)}
+                        >
+                          <Icon size={16} />
+                          <span>{label}</span>
+                          {badge(key)}
+                        </button>
+                      ))}
+                      {aiMenu(true)}
+                    </div>
+                  </nav>
+                  <div className="sidebar-library">{sidebar}</div>
+                  <div className="sidebar-nav-footer">
+                    <button type="button" aria-label="Quick Thought" className="sidebar-nav-item" onClick={onCapture}>
+                      <Zap size={16} />
+                      <span>Quick Thought</span>
+                      <kbd>Ctrl Shift C</kbd>
+                    </button>
+                    <button type="button" aria-label="Settings" className="sidebar-nav-item" onClick={() => w.setSettingsOpen(true)}>
+                      <Settings size={16} />
+                      <span>Settings</span>
+                    </button>
+                  </div>
                 </aside>
               </Panel>
               <Separator className="pane-separator" />
             </>
           )}
           <Panel id="document" minSize="35%">
-            <main className="workspace-main">{children}</main>
+            <div className="document-column">
+              <header
+                className="workspace-topbar"
+                aria-label="Workspace tabs and actions"
+              >
+                <IconButton
+                  label="Toggle library"
+                  aria-expanded={desktop ? left : mobileLeft}
+                  onClick={() =>
+                    desktop ? setLeft((v) => !v) : setMobileLeft((v) => !v)
+                  }
+                >
+                  <PanelLeft size={17} />
+                </IconButton>
+                <Tabs />
+                <IconButton label="New note" onClick={onNew}>
+                  <Plus size={18} />
+                </IconButton>
+                <div className="workspace-actions">
+                  <button
+                    className="search-trigger"
+                    aria-label="Search your library"
+                    title="Search notes and commands (Ctrl K)"
+                    onClick={onSearch}
+                  >
+                    <Search size={15} />
+                    <span className="search-trigger-label">Search</span>
+                    <kbd>Ctrl K</kbd>
+                  </button>
+                  <button
+                    className="ai-switch"
+                    role="switch"
+                    aria-label="AI features"
+                    aria-checked={prefs.aiEnabled}
+                    onClick={() => set({ aiEnabled: !prefs.aiEnabled })}
+                    title="Show or hide AI tools in this browser"
+                  >
+                    <span>AI</span>
+                    <span className="switch-track" aria-hidden="true">
+                      <span />
+                    </span>
+                  </button>
+                  {w.active && (
+                    <IconButton
+                      label="Toggle details"
+                      aria-expanded={wide ? right : mobileRight}
+                      className={(wide ? right : mobileRight) ? "active" : ""}
+                      onClick={() =>
+                        wide ? setRight((v) => !v) : setMobileRight((v) => !v)
+                      }
+                    >
+                      <PanelRight size={17} />
+                    </IconButton>
+                  )}
+                  {moreMenu}
+                </div>
+              </header>
+              <main className="workspace-main">{children}</main>
+            </div>
           </Panel>
           {wide && right && rail && (
             <>
@@ -422,7 +480,7 @@ export function Shell({
               <span>{key === "notifications" ? "Activity" : label}</span>
             </button>
           ))}
-          {prefs.aiEnabled && <div className="mobile-ai-entry">{aiMenu}</div>}
+          {prefs.aiEnabled && <div className="mobile-ai-entry">{aiMenu()}</div>}
           <IconButton label="Quick Thought" onClick={onCapture}>
             <Plus size={21} />
           </IconButton>
@@ -455,7 +513,7 @@ export function Shell({
           <label>
             Theme
             <select
-              value={theme ?? "light"}
+              value={theme ?? "dark"}
               onChange={(e) => setTheme(e.target.value)}
             >
               <option value="light">Light</option>

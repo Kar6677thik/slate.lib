@@ -52,6 +52,7 @@ import {
   Modal,
 } from "@/components/common/primitives";
 import { Button } from "@/components/ui/button";
+import { ReadingSettings, ThemeToggle } from "@/components/reader/reading-settings";
 const Markdown = dynamic(() => import("@/components/reader/markdown"), {
   ssr: false,
 });
@@ -422,6 +423,8 @@ export function NoteWorkbench({ note }: { note: Note }) {
   };
   const words = source.trim().split(/\s+/).filter(Boolean).length;
   const folders = note.path.split("/").slice(0, -1);
+  // About 230 words a minute for considered reading; never "0 min".
+  const readingMinutes = Math.max(1, Math.round(words / 230));
   const noteActions: ItemMenuAction[] = [
     ...(questionNote && !answered
       ? [
@@ -553,6 +556,8 @@ export function NoteWorkbench({ note }: { note: Note }) {
               {waitingCount > 0 && <span className="comment-waiting-dot" aria-hidden />}
             </button>
           )}
+          {mode !== "write" && <ReadingSettings />}
+          <ThemeToggle />
           <span className="save-status" aria-live="polite">
             <span className="word-count">
               {words.toLocaleString()} word{words === 1 ? "" : "s"} ·{" "}
@@ -639,6 +644,10 @@ export function NoteWorkbench({ note }: { note: Note }) {
           <div className="reader-scroll">
             <header className="reader-title">
               <h1>{note.title}</h1>
+              <p className="reader-meta">
+                {folders.length ? folders.join(" / ") : "Library"} ·{" "}
+                {readingMinutes} min read
+              </p>
             </header>
             <div className="commentable" ref={readerRoot}>
               <Markdown

@@ -191,18 +191,18 @@ test("attachments upload, backlinks navigate, and sync runs", async ({
     .poll(() => state.requests.some((r) => r.path === "v1/sync"))
     .toBe(true);
 });
-test("light defaults, dark preference persists, and recent opens the note", async ({
+test("dark defaults, light preference persists, and recent opens the note", async ({
   page,
 }) => {
   await mockSlate(page);
   await connect(page);
-  await expect(page.locator("html")).toHaveClass(/light/);
+  await expect(page.locator("html")).toHaveClass(/dark/);
   await openNote(page);
   await page.getByRole("button", { name: "Workspace menu" }).click();
   await page.getByRole("menuitem", { name: "Change theme", exact: true }).click();
-  await expect(page.locator("html")).toHaveClass(/dark/);
+  await expect(page.locator("html")).toHaveClass(/light/);
   await page.reload();
-  await expect(page.locator("html")).toHaveClass(/dark/);
+  await expect(page.locator("html")).toHaveClass(/light/);
   await page
     .getByRole("button", { name: "Recent", exact: true })
     .first()

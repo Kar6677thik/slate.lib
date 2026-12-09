@@ -94,7 +94,7 @@ The web client now exposes a declarative command registry grouped by Create, Nav
 
 Current command families include note/folder/question/capture/daily creation; primary and smart-view navigation; save/read/write/split/favorite/file operations; backlinks, outgoing links, related notes, graph, history, document info, and wiki export; tab and pane controls; refresh/sync/recovery/rediscovery/link diagnostics; theme selection; and settings. Commands that do not have a real implementation or valid current context are omitted.
 
-Desktop shortcuts are `Ctrl/Cmd+K` for blended search, `Ctrl/Cmd+Shift+P` for command-only mode, `Ctrl/Cmd+S` to save, `Ctrl/Cmd+W` to close the active tab, `Ctrl/Cmd+Tab` and `Ctrl/Cmd+Shift+Tab` to change tabs, `Ctrl/Cmd+N` for a new note, and `Ctrl/Cmd+Shift+C` for Quick Thought. Inside CodeMirror, `Ctrl/Cmd+K` remains the Markdown-link command; the command-only shortcut always opens the Command Center.
+Desktop shortcuts are `Ctrl/Cmd+K` for blended search, `Ctrl/Cmd+Shift+P` for command-only mode, `Ctrl/Cmd+S` to save, `Ctrl/Cmd+W` to close the active tab, `Ctrl/Cmd+Tab` and `Ctrl/Cmd+Shift+Tab` to change tabs, `Ctrl/Cmd+N` for a new note, `Ctrl/Cmd+Shift+C` for Quick Thought, and `Ctrl/Cmd+J` for Ask Slate. Outside fields and the editor, `J` and `K` step through the notes of the open note's folder. Inside CodeMirror, `Ctrl/Cmd+K` remains the Markdown-link command; the command-only shortcut always opens the Command Center.
 ## Evolution of Thought
 
 Evolution of Thought traces a topic, project, folder, active note, or set of open notes across committed versions. Open it from the Command Center, the note toolbar, Project Brain, or a search result. The workspace separates a dated timeline, before/after evidence, the newest canonical view, and source navigation.
@@ -135,3 +135,9 @@ Keyboard review supports J/Down, K/Up, Enter, E, M, Q, A, and D outside text inp
 ## Workspace layout
 
 Each surface has one home. The sidebar holds only the file tree, bookmarks, and project roots. The Library page is the landing page: search, recently opened notes, favorites, and every smart view, plus Rediscover, Link health, and Deleted notes. On phones, where there is no sidebar, it also shows the folder tree. A note opens with a single toolbar: a labelled Read / Write / Split switch, the folder path (Read) or formatting and attachment tools (Write, Split), AI indicators, word count, save state, Save, and one actions menu. That menu holds Answer question, Evolution of this note, Export wiki links, favorites, and file operations. In Read mode, the note title opens the document instead of sitting in fixed chrome. The status bar shows the connected server and sync state.
+
+## Reader and theme
+
+The workspace opens in a dark reading theme by default: a warm near-black ground, off-white text, and notes set in Newsreader at 20px with a 1.7 line height. The light theme keeps the same layout on paper tones; the sun and moon button in the note toolbar switches between them, and Settings offers Light, Dark and System. The **Aa** menu sets the reader's text size (17-24px) and line length (Narrow, Default, Wide) for this browser. Inter is the interface face. Both fonts are self-hosted at build time, so the browser never contacts a font service.
+
+On desktop, a labelled sidebar holds the product mark, the destinations (Library, Inbox, Recent, Notifications, AI tools), the library tree, Quick Thought and Settings. Collapsing the library pane leaves the compact icon rail in its place.

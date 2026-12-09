@@ -58,7 +58,7 @@ Optional real integration is **read-only** and skipped unless `SLATE_TEST_SERVER
 - Ask Slate: optional source-grounded research over library, note, folder/project, selected-note or selected-text scopes; strict evidence by default, streamed validated citations, and browser-local bounded follow-ups.
 - Details: backlinks, outgoing links, metadata, read-only history and server Git status.
 
-Shortcuts: `Ctrl/Cmd+K` opens search outside the editor and inserts a Markdown link inside it; `Ctrl/Cmd+S` saves; `Ctrl/Cmd+B/I` formats; `Ctrl/Cmd+F` searches in the editor; `Ctrl+Shift+C` captures. `Ctrl+Tab`, `Ctrl+Shift+Tab` and `Ctrl+W` are handled where the browser permits interception; browser-reserved shortcuts may take precedence. Middle-click closes a document tab.
+Shortcuts: `Ctrl/Cmd+K` opens search outside the editor and inserts a Markdown link inside it; `Ctrl/Cmd+S` saves; `Ctrl/Cmd+B/I` formats; `Ctrl/Cmd+F` searches in the editor; `Ctrl+Shift+C` captures; `Ctrl/Cmd+J` opens Ask Slate; `J` and `K` step to the next and previous note in the open note's folder whenever no field has the keyboard. `Ctrl+Tab`, `Ctrl+Shift+Tab` and `Ctrl+W` are handled where the browser permits interception; browser-reserved shortcuts may take precedence. Middle-click closes a document tab.
 
 ## Work and privacy
 
