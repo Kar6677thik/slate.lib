@@ -72,3 +72,24 @@ test("J pressed twice while the folder loads moves two notes, and a tab chosen m
   await page.waitForTimeout(900);
   await expect(page.locator(".reader-title h1")).toHaveText("Library architecture");
 });
+
+test("after J lands, picking the previous tab by hand makes J start from that tab again", async ({ page }) => {
+  const slate = await mockSlate(page);
+  for (const [id, title] of [["0000000b-0000-4000-8000-000000000000", "Build log"], ["0000000c-0000-4000-8000-000000000000", "Coding standards"]] as const)
+    slate.notes.set(id, { id, title, path: `Projects/${title}.md`, revision: '"r1"', markdown: `---
+id: ${id}
+---
+
+# ${title}
+
+Text.
+` });
+  await connect(page);
+  await openNote(page);
+  await page.locator("body").press("j");
+  await expect(page.locator(".reader-title h1")).toHaveText("Build log");
+  await page.getByRole("tab", { name: /Library architecture/ }).first().click();
+  await expect(page.locator(".reader-title h1")).toHaveText("Library architecture");
+  await page.locator("body").press("j");
+  await expect(page.locator(".reader-title h1")).toHaveText("Build log");
+});
