@@ -510,3 +510,12 @@ kbd {
     font-size: calc(var(--reader-size, 20px) - 2px);
   }
 }
+
+/* The top bar lives in the document pane, which can be far narrower than the viewport. */
+.document-column { container: document / inline-size; }
+@container document (max-width: 620px) {
+  .search-trigger { min-width: 0; }
+  .search-trigger kbd, .search-trigger-label { display: none; }
+  .ai-switch > span:first-child { display: none; }
+  .app-shell .workspace-topbar .document-tab { min-width: 96px; }
+}

@@ -127,8 +127,11 @@ export function ReaderComments({
       if (outside) run();
     });
     observer.observe(container, { childList: true, subtree: true, characterData: true });
+    // A new line length resizes the article without always resizing the container; watch both.
     const resize = new ResizeObserver(run);
     resize.observe(container);
+    const article = articleIn(container);
+    if (article) resize.observe(article);
     return () => {
       cancelAnimationFrame(frame);
       observer.disconnect();
