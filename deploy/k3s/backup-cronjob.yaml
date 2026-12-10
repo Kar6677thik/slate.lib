@@ -4,6 +4,11 @@ kind: CronJob
 metadata:
   name: slate-backup
   namespace: slate
+  labels:
+    app.kubernetes.io/name: slate
+    app.kubernetes.io/component: backup
+    # Orbit's Jobs & backups page counts this CronJob as Slate's off-site backup.
+    orbit.backup/scope: offsite
 spec:
   schedule: "17 2 * * *"
   concurrencyPolicy: Forbid
