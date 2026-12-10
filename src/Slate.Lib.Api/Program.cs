@@ -129,6 +129,10 @@ builder.Services.AddSingleton(new OperationalHealth(paths.Root, assetRoot, authe
 builder.Services.AddSingleton(Microsoft.Extensions.Options.Options.Create(updateOptions));
 builder.Services.AddSingleton<UpdateCatalog>();
 builder.Services.AddHostedService<GitBackgroundService>();
+// The Postgres library database. Optional until the storage cutover (docs/STORAGE.md).
+// A factory registration, so the container owns the data source and disposes it at shutdown.
+builder.Services.AddSingleton(_ => new Slate.Lib.Api.Database.SlateDatabase(builder.Configuration["Database:ConnectionString"]));
+builder.Services.AddHostedService<Slate.Lib.Api.Database.DatabaseStartupService>();
 builder.Services.Configure<ForwardedHeadersOptions>(options =>
 {
     options.ForwardedHeaders = ForwardedHeaders.XForwardedProto;
@@ -217,6 +221,7 @@ app.MapGet("/health/ready", (OperationalHealth health) =>
     var ready = health.Readiness();
     return ready.Ready ? Results.Ok(new { status = ready.State }) : Results.Json(new { status = "NotReady", detail = ready.State }, statusCode: 503);
 });
+app.MapGet("/v1/database", (Slate.Lib.Api.Database.SlateDatabase database) => Results.Ok(database.Status));
 app.MapGet("/v1/status", (LibraryStore library, SearchIndex search, LinkIndex links, GitSyncService git, OperationalHealth health) =>
 {
     var backup = health.ReadBackupStatus();
