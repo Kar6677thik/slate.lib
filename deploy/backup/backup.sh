@@ -41,7 +41,7 @@ finish() {
 # A Job created by hand from this CronJob isn't serialized with the scheduled one. Refuse to run alongside
 # another backup pod, so one job can't bring the API back in the middle of the other's quiet window.
 others="$(kubectl -n "$namespace" get pods -l app.kubernetes.io/name=slate,app.kubernetes.io/component=backup \
-  --field-selector=status.phase=Running -o name | grep -v "^pod/${HOSTNAME:-}\$" || true)"
+  --field-selector=status.phase=Running -o name | grep -v "^pod/$(hostname)\$" || true)"
 if [ -n "$others" ]; then
   echo "Another backup is running ($others); not starting a second one." >&2
   exit 75
