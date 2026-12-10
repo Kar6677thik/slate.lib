@@ -35,6 +35,8 @@ finish() {
   mkdir -p /data/state
   printf '{"state":"%s","completedAt":"%s","snapshot":"%s","detail":"%s"}\n' "$state" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${snapshot:-unknown}" "$detail" > "$temporary_status"
   mv "$temporary_status" "$status_file"
+  # The job runs as root; hand the file to the API's user (1654), as the host-level backup did.
+  chown 1654:1654 "$status_file" 2>/dev/null || true
   exit "$result"
 }
 
