@@ -429,9 +429,14 @@ public sealed class SearchIndex : IDisposable
         lock (gate)
         {
             if (disposed) return;
-            try { if (uncommitted) writer.Commit(); } catch { }
             disposed = true;
-            readers.Dispose(); writer.Dispose(); directory.Dispose(); analyzer.Dispose();
+            // Close without writing: Rollback drops uncommitted changes (at most one commit delay's
+            // worth) and releases the write lock without touching disk, which keeps shutdown fast and
+            // free of I/O failures. Reconcile re-indexes those notes at the next start.
+            try { readers.Dispose(); } catch { }
+            try { writer.Rollback(); } catch { try { writer.Dispose(); } catch { } }
+            try { directory.Dispose(); } catch { }
+            analyzer.Dispose();
         }
     }
 

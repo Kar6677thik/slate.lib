@@ -91,7 +91,7 @@ public sealed class SpeedTests
     }
 
     [Fact]
-    public void SavesAreSearchableImmediatelyAndSurviveAReopen()
+    public void SavesAreSearchableImmediatelyAndAfterARestart()
     {
         using var f = new TestLibrary();
         var path = Path.Combine(f.DerivedRoot, "search");
@@ -102,7 +102,9 @@ public sealed class SpeedTests
         Assert.Equal(f.NoteId, Assert.Single(store.Search("quokka", 0, 20).Results).Id);
         index.Dispose();
 
+        // Shutdown skips the final commit; starting the library again reconciles the index.
         using var reopened = new SearchIndex(path);
-        Assert.Equal(f.NoteId, Assert.Single(reopened.Search("quokka").Results).Id);
+        var restarted = new LibraryStore(new(f.Root), reopened, null);
+        Assert.Equal(f.NoteId, Assert.Single(restarted.Search("quokka", 0, 20).Results).Id);
     }
 }
