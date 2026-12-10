@@ -325,14 +325,6 @@ public sealed class NoteShareApiTests
         Directory.Delete(Path.Combine(fixture.Root, "Other", "Drafts"));
         Assert.Equal(4, shares.ListAll().Count);
 
-        // If the links can't be closed, the folder stays where it is.
-        Action<string?> broken = _ => throw new IOException("The share file can't be written.");
-        library.FoldersChanged += broken;
-        Assert.Throws<IOException>(() => library.Rename(new("Science", "Physics")));
-        Assert.Throws<IOException>(() => library.Delete(new("Drafts", true)));
-        library.FoldersChanged -= broken;
-        Assert.True(library.FolderExists("Science") && library.FolderExists("Drafts"));
-
         // Renaming a folder closes its links and the links to folders under it, so a new folder at the old path stays private.
         library.Rename(new("Science", "Physics"));
         library.CreateFolder(new("", "Science"));
@@ -355,6 +347,18 @@ public sealed class NoteShareApiTests
         library.CreateFolder(new("", "Drafts"));
         Assert.Equal(404, (await OnShareListener(factory, "/v1/shared/" + drafts)).Response.StatusCode);
         Assert.DoesNotContain(shares.ListAll(), share => share.Folder is not null);
+
+        // If the links can't be closed, the folder stays where it is. (Kept on its own folder, after the checks above, so
+        // those run against links that were still open.)
+        library.CreateFolder(new("", "Kept"));
+        Action<string?> broken = _ => throw new IOException("The share file can't be written.");
+        library.FoldersChanged += broken;
+        Assert.Throws<IOException>(() => library.Rename(new("Kept", "Moved")));
+        Assert.Throws<IOException>(() => library.Move(new("Kept", "Physics")));
+        Assert.Throws<IOException>(() => library.Delete(new("Kept", true)));
+        library.FoldersChanged -= broken;
+        Assert.True(library.FolderExists("Kept"));
+        Assert.False(library.FolderExists("Moved") || library.FolderExists("Physics/Kept"));
     }
 
     [Fact]
