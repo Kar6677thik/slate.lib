@@ -47,7 +47,7 @@ public sealed class TestLibrary : IDisposable
     private static void DeleteTestDirectory(string path)
     {
         // Web tests stop the app host on its own thread, so the search index may still be closing
-        // (and writing its final commit) for a moment after the test body ends.
+        // (finishing merges and its final commit) for a few seconds after the test body ends on a slow runner.
         for (var attempt = 1; ; attempt++)
         {
             try
@@ -57,7 +57,7 @@ public sealed class TestLibrary : IDisposable
                 Directory.Delete(path, true);
                 return;
             }
-            catch (Exception exception) when (attempt < 20 && exception is IOException or UnauthorizedAccessException)
+            catch (Exception exception) when (attempt < 100 && exception is IOException or UnauthorizedAccessException)
             {
                 Thread.Sleep(100);
             }
