@@ -12,7 +12,8 @@ if [ -z "${RESTIC_PASSWORD:-}" ] && [ -z "${RESTIC_PASSWORD_FILE:-}" ]; then ech
 stage="$(mktemp -d)"
 cleanup() { rm -rf "$stage"; }
 trap cleanup EXIT INT TERM
-restic restore "$snapshot" --target "$stage"
+# --host and --tag keep "latest" to Slate's own file snapshots in the shared repository.
+restic restore "$snapshot" --host slate --tag slate-files --target "$stage"
 restored="$stage/data"
 test -f "$restored/library/.slate/library.json"
 test -d "$restored/assets/objects"

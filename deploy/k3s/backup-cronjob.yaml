@@ -1,3 +1,4 @@
+# Nightly: Slate's files and its database into the shared restic repository (docs/STORAGE.md).
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -13,6 +14,10 @@ spec:
       backoffLimit: 1
       ttlSecondsAfterFinished: 604800
       template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: slate
+            app.kubernetes.io/component: backup
         spec:
           restartPolicy: Never
           serviceAccountName: slate-backup
@@ -27,13 +32,111 @@ spec:
                   valueFrom:
                     fieldRef:
                       fieldPath: metadata.namespace
+                - name: PGHOST
+                  value: slate-postgres
+                - name: PGUSER
+                  value: slate
+                - name: PGDATABASE
+                  value: slate
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: slate-postgres
+                      key: password
               envFrom:
                 - secretRef:
                     name: slate-backup
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 128Mi
+                limits:
+                  memory: 512Mi
               volumeMounts:
                 - name: data
                   mountPath: /data
+                - name: cache
+                  mountPath: /root/.cache
           volumes:
             - name: data
               persistentVolumeClaim:
                 claimName: slate-data
+            - name: cache
+              emptyDir: {}
+---
+# Monthly: restore the newest backups into throwaway space and check them. Never touches production data.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: slate-restore-drill
+  namespace: slate
+spec:
+  schedule: "41 3 3 * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      ttlSecondsAfterFinished: 2592000
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: slate
+            app.kubernetes.io/component: restore-drill
+        spec:
+          restartPolicy: Never
+          imagePullSecrets:
+            - name: slate-registry
+          initContainers:
+            # A scratch Postgres that lives only as long as the drill. Native sidecar: it stops when the drill ends.
+            - name: scratch-postgres
+              image: pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
+              restartPolicy: Always
+              args: ["-c", "listen_addresses=127.0.0.1", "-c", "shared_buffers=32MB"]
+              env:
+                - name: POSTGRES_HOST_AUTH_METHOD
+                  value: trust
+                - name: PGDATA
+                  value: /var/lib/postgresql/data/pgdata
+              volumeMounts:
+                - name: scratch
+                  mountPath: /var/lib/postgresql/data
+              resources:
+                requests:
+                  memory: 64Mi
+                limits:
+                  memory: 256Mi
+          containers:
+            - name: drill
+              image: ghcr.io/owner/slate.lib-backup:replace-me
+              imagePullPolicy: IfNotPresent
+              command: ["/usr/local/bin/slate-restore-drill"]
+              env:
+                - name: PGHOST
+                  value: 127.0.0.1
+                - name: PGUSER
+                  value: postgres
+                # Until the cutover (docs/STORAGE.md, phase 3) the database may legitimately be empty.
+                - name: DRILL_MIN_ITEMS
+                  value: "0"
+              envFrom:
+                - secretRef:
+                    name: slate-backup
+              resources:
+                requests:
+                  memory: 64Mi
+                limits:
+                  memory: 384Mi
+              volumeMounts:
+                - name: cache
+                  mountPath: /root/.cache
+                - name: work
+                  mountPath: /tmp
+          volumes:
+            - name: scratch
+              emptyDir: {}
+            - name: cache
+              emptyDir: {}
+            - name: work
+              emptyDir: {}
