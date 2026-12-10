@@ -106,7 +106,11 @@ export function SharedNote({ token, note, noteId }: { token: string; note: Share
 export function SharedFolder({ token, folder }: { token: string; folder: SharedFolderView }) {
   const base = linkBase(token);
   const groups = new Map<string, SharedFolderView["notes"]>();
-  for (const note of folder.notes) groups.set(note.folder, [...(groups.get(note.folder) ?? []), note]);
+  for (const note of folder.notes) {
+    const group = groups.get(note.folder);
+    if (group) group.push(note);
+    else groups.set(note.folder, [note]);
+  }
   const ordered = [...groups.entries()].sort(([a], [b]) => (a === "" ? -1 : b === "" ? 1 : a.localeCompare(b)));
   return (
     <div className="shared-page">

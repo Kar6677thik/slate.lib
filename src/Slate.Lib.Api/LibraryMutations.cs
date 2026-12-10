@@ -171,6 +171,7 @@ public sealed partial class LibraryStore
             }
             else RewriteMovedFolderAssets(request.Path, targetRelative);
             RebuildIndex();
+            if (isDirectory) FolderGone(request.Path);
             StructuralChange();
             return Result(targetRelative, isDirectory);
         }
@@ -196,6 +197,7 @@ public sealed partial class LibraryStore
                 if (rewritten != markdown) AtomicReplace(destination, rewritten);
             }
             RebuildIndex();
+            if (isDirectory) FolderGone(request.SourcePath);
             StructuralChange();
             return Result(targetRelative, isDirectory);
         }
@@ -264,6 +266,7 @@ public sealed partial class LibraryStore
             }
             else File.Delete(full);
             RebuildIndex();
+            if (isDirectory) FolderGone(request.Path);
             StructuralChange();
             return new(request.Path, isDirectory, null, count);
         }
@@ -419,5 +422,6 @@ public sealed partial class LibraryStore
         assetNoteIndex.Clear();
         assetReferences.Clear();
         foreach (var relative in Discover(paths)) Load(relative);
+        FoldersMayHaveChanged();
     }
 }

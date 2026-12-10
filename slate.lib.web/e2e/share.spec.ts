@@ -64,7 +64,7 @@ test("the owner makes a link, sees it once, and stops sharing", async ({ page })
   await openNote(page);
   await page.getByRole("button", { name: "Share note" }).click();
   const dialog = page.getByRole("dialog", { name: "Share “Library architecture”" });
-  await expect(dialog.getByText("Nobody else can open this note.")).toBeVisible();
+  await expect(dialog.getByText("No direct links to this note.")).toBeVisible();
   await dialog.getByLabel("Link expires").selectOption({ label: "In 7 days" });
   await dialog.getByLabel("Who it's for (optional)").fill("Reading group");
   await dialog.getByRole("button", { name: "Make link" }).click();
@@ -74,7 +74,7 @@ test("the owner makes a link, sees it once, and stops sharing", async ({ page })
   expect(slate.requests.find((r) => r.method === "POST" && r.path.endsWith("/shares"))?.body).toEqual({ expiresInDays: 7, label: "Reading group" });
 
   await dialog.getByRole("button", { name: "Stop sharing Reading group" }).click();
-  await expect(dialog.getByText("Nobody else can open this note.")).toBeVisible();
+  await expect(dialog.getByText("No direct links to this note.")).toBeVisible();
   await expect(dialog.getByLabel("Share link")).toHaveCount(0);
 });
 
@@ -112,7 +112,7 @@ test("the owner shares a folder from its menu, then stops it from the Shared lis
   await page.getByRole("button", { name: "Actions for Projects" }).first().click();
   await page.getByRole("menuitem", { name: "Share folder…" }).click();
   const dialog = page.getByRole("dialog", { name: "Share “Projects”" });
-  await expect(dialog.getByText("Nobody else can open this folder.")).toBeVisible();
+  await expect(dialog.getByText("No links to this folder.")).toBeVisible();
   await expect(dialog.getByText(/including notes you add later/)).toBeVisible();
   await dialog.getByLabel("Include subfolders").check();
   await dialog.getByRole("button", { name: "Make link" }).click();

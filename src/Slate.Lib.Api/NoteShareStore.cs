@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Slate.Lib.Api;
 
@@ -45,9 +46,10 @@ public sealed class NoteShareStore(string file, Func<DateTimeOffset>? now = null
     private readonly Func<DateTimeOffset> now = now ?? (() => DateTimeOffset.UtcNow);
     private readonly Lock gate = new();
 
-    // Folder links were added without a schema bump: an older build reads a folder link as a note link to no note, which
-    // opens nothing, rather than refusing the whole file.
-    private sealed record Stored(Guid Id, Guid? NoteId, string? Label, string TokenHash, DateTimeOffset CreatedAt, DateTimeOffset? ExpiresAt,
+    // Folder links were added without a schema bump. A folder link is written without a noteId at all (never "noteId": null,
+    // which the older build's non-nullable Guid would refuse, and with it the whole file), so an older build reads it as a
+    // link to the empty note id, which opens nothing.
+    private sealed record Stored(Guid Id, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? NoteId, string? Label, string TokenHash, DateTimeOffset CreatedAt, DateTimeOffset? ExpiresAt,
         DateTimeOffset? RevokedAt, int Opens, DateTimeOffset? LastOpenedAt, string? Folder = null, bool IncludeSubfolders = false);
     private sealed record Document(int SchemaVersion, IReadOnlyList<Stored> Shares);
 
@@ -130,6 +132,38 @@ public sealed class NoteShareStore(string file, Func<DateTimeOffset>? now = null
     }
 
     /// <summary>
+    /// Closes, for good, every folder link whose folder is <paramref name="gone"/> or sits under it, and every one whose folder
+    /// no longer exists. A folder that is renamed, moved or deleted takes its links with it, so a new folder made later at the
+    /// old path never opens to an old link. Returns how many links closed.
+    /// </summary>
+    public int CloseFolders(string? gone, Func<string, bool> exists)
+    {
+        // The existence check runs outside this lock: it takes the library's lock, which a caller may already hold.
+        string[] folders;
+        lock (gate)
+        {
+            var at = now();
+            folders = [.. Load().Shares.Where(s => s.Folder is not null && Works(s, at)).Select(s => s.Folder!).Distinct(StringComparer.OrdinalIgnoreCase)];
+        }
+        var closing = folders.Where(folder => Within(folder, gone) || !exists(folder)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (closing.Count == 0) return 0;
+        lock (gate)
+        {
+            var at = now();
+            var document = Load();
+            var closed = 0;
+            var shares = Pruned(document.Shares, at).Select(s =>
+            {
+                if (s.Folder is null || !Works(s, at) || !closing.Contains(s.Folder)) return s;
+                closed++;
+                return s with { RevokedAt = at };
+            }).ToArray();
+            if (closed > 0) Write(document with { Shares = shares });
+            return closed;
+        }
+    }
+
+    /// <summary>
     /// The note or folder a token opens, or null when the token is malformed, unknown, revoked or expired: all of them look the same
     /// from outside. Counting the open is optional, so the page and its pictures count one visit, not one per image.
     /// </summary>
@@ -165,6 +199,9 @@ public sealed class NoteShareStore(string file, Func<DateTimeOffset>? now = null
 
     // Library paths are matched without regard to case, like the library itself.
     private static bool SameFolder(string? a, string? b) => a is not null && b is not null && string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+    private static bool Within(string folder, string? gone) =>
+        gone is not null && (SameFolder(folder, gone) || folder.StartsWith(gone.TrimEnd('/') + "/", StringComparison.OrdinalIgnoreCase));
 
     private static string Hash(string token) => Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(token))).ToLowerInvariant();
 

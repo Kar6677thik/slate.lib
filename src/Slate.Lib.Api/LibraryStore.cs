@@ -21,6 +21,14 @@ public sealed partial class LibraryStore
     public Guid LibraryId { get; }
     public int NoteCount { get { lock (gate) return notes.Count; } }
 
+    /// <summary>
+    /// Raised under the writer lock whenever folders may have moved: with the old path after a folder is renamed, moved or
+    /// deleted, and with null after the library is reread from disk (a sync, a bulk operation, a refresh). Whatever remembers
+    /// folder paths, such as folder share links, drops the ones that no longer lead to the same folder, before any later
+    /// change can make a new folder at that path.
+    /// </summary>
+    public event Action<string?>? FoldersChanged;
+
     public string LibraryVersion => processVersion + ":" + Interlocked.Read(ref mutationVersion);
 
     public LibraryStore(LibraryPaths paths) : this(paths, null, null, null, null) { }
@@ -244,6 +252,16 @@ public sealed partial class LibraryStore
         if (links is not null) try { links.Upsert(note); search?.UpdateBacklinks(links.WithBacklinks()); } catch { ReconcileLinks(); }
         git?.MarkPending();
         Interlocked.Increment(ref mutationVersion);
+    }
+
+    // A move, rename or delete of a folder fails loudly if its links cannot be closed. A reread (a sync, say) does not: the
+    // shared-link reads still refuse a folder that is gone, and close its links when they can.
+    private void FolderGone(string relative) => FoldersChanged?.Invoke(relative);
+
+    private void FoldersMayHaveChanged()
+    {
+        try { FoldersChanged?.Invoke(null); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or JsonException) { }
     }
 
     private void StructuralChange()

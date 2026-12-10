@@ -39,14 +39,25 @@ export type SharedRendering = {
   notes?: SharedNoteLink[] | null;
   href?: (noteId: string) => string;
 };
-/** The note a link points at, matching the way the reader names it: by raw text, target, or target#heading. */
+/** A destination as the reader means it: the renderer percent-encodes hrefs (Café.md arrives as Caf%C3%A9.md), the API keeps them as written. */
+function decoded(value: string) {
+  try {
+    return decodeURI(value);
+  } catch {
+    return value; // A stray % is just text.
+  }
+}
+/**
+ * The note a link points at, matching the way the reader names it: by raw text, then the whole destination
+ * (target#heading), and only then the bare target, so [[Target]] never borrows an earlier [[Target#One]]'s heading.
+ */
 function matchLink<T extends { raw: string; target: string; heading?: string | null }>(links: T[] | null | undefined, target: string | null | undefined) {
-  return links?.find(
-    (l) =>
-      l.target === target ||
-      l.raw === target ||
-      l.raw === `[[${target}]]` ||
-      l.target + (l.heading ? "#" + l.heading : "") === target,
+  if (!links || target == null) return undefined;
+  const want = decoded(target);
+  return (
+    links.find((l) => l.raw === target || l.raw === `[[${target}]]`) ??
+    links.find((l) => decoded(l.target + (l.heading ? "#" + l.heading : "")) === want) ??
+    links.find((l) => decoded(l.target) === want)
   );
 }
 const outward = /^(?:https?:|mailto:|#)/i;

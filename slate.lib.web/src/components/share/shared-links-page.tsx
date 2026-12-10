@@ -2,6 +2,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FileText, Folder } from "lucide-react";
 import type { NoteShare, NoteShareListing } from "@/lib/api/contracts";
+import { ApiError } from "@/lib/api/client";
 import { useApi } from "@/lib/auth/context";
 import { useWorkspace } from "@/features/notes/workspace-context";
 import { Button } from "@/components/ui/button";
@@ -15,7 +16,14 @@ export function SharedLinksPage() {
   const client = useQueryClient();
   const shares = useQuery({ queryKey: ["all-shares"], queryFn: ({ signal }) => api.allShares(signal) });
   const revoke = useMutation({
-    mutationFn: (share: NoteShare) => api.revokeAnyShare(share.id),
+    mutationFn: async (share: NoteShare) => {
+      try {
+        await api.revokeAnyShare(share.id);
+      } catch (e) {
+        // Already stopped (in another tab, say, or its folder moved): the link is closed either way, so just refresh the list.
+        if (!(e instanceof ApiError && e.status === 404)) throw e;
+      }
+    },
     onSuccess: () => {
       for (const key of ["all-shares", "note-shares", "folder-shares"]) void client.invalidateQueries({ queryKey: [key] });
     },

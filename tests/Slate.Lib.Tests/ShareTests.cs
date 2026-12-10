@@ -14,6 +14,26 @@ namespace Slate.Lib.Tests;
 
 public sealed class NoteShareStoreTests
 {
+    // The share record as the build before folder links read it: a note id that is never null.
+    private sealed record V1Stored(Guid Id, Guid NoteId, string? Label, string TokenHash, DateTimeOffset CreatedAt, DateTimeOffset? ExpiresAt,
+        DateTimeOffset? RevokedAt, int Opens, DateTimeOffset? LastOpenedAt);
+    private sealed record V1Document(int SchemaVersion, IReadOnlyList<V1Stored> Shares);
+
+    [Fact]
+    public void TheOlderBuildStillReadsTheFileWithFolderLinksInIt()
+    {
+        using var fixture = new TestLibrary();
+        var file = Path.Combine(fixture.DerivedRoot, "shares.json");
+        var store = new NoteShareStore(file);
+        var (note, _) = store.Create(fixture.NoteId, new(null, null));
+        var (folder, _) = store.CreateForFolder("Science", new("Science", false, null, null));
+
+        var old = JsonSerializer.Deserialize<V1Document>(File.ReadAllText(file), new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        Assert.Equal(fixture.NoteId, old.Shares.Single(s => s.Id == note.Id).NoteId);
+        Assert.Equal(Guid.Empty, old.Shares.Single(s => s.Id == folder.Id).NoteId); // Opens nothing there.
+        Assert.Null(Assert.Single(store.ListFolder("Science")).NoteId);
+    }
+
     [Fact]
     public void KeepsOnlyTheTokensHashAndOpensUntilRevoked()
     {
@@ -276,5 +296,49 @@ public sealed class NoteShareApiTests
         factory.Services.GetRequiredService<LibraryStore>().Refresh();
         Assert.Equal(404, (await OnShareListener(factory, "/v1/shared/" + token)).Response.StatusCode);
         Assert.Equal(404, (await OnShareListener(factory, $"/v1/shared/{token}/notes/{fixture.NoteId}")).Response.StatusCode);
+
+        // And for good: moving it back does not reopen the link.
+        Directory.Move(Path.Combine(fixture.Root, "Physics"), Path.Combine(fixture.Root, "Science"));
+        factory.Services.GetRequiredService<LibraryStore>().Refresh();
+        Assert.Equal(404, (await OnShareListener(factory, "/v1/shared/" + token)).Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task AFolderLinkClosesForGoodWhenItsFolderIsRenamedMovedOrDeleted()
+    {
+        using var fixture = new TestLibrary();
+        using var factory = new Factory(fixture);
+        var library = factory.Services.GetRequiredService<LibraryStore>();
+        var shares = factory.Services.GetRequiredService<NoteShareStore>();
+        fixture.Write("Other/Kept.md", $"---\nid: {Guid.NewGuid()}\n---\n# Kept\n");
+        fixture.Write("Drafts/Draft.md", $"---\nid: {Guid.NewGuid()}\n---\n# Draft\n");
+        library.Refresh();
+        var (_, science) = shares.CreateForFolder("Science", new("Science", true, null, null));
+        var (_, databases) = shares.CreateForFolder("Science/Databases", new("Science/Databases", false, null, null));
+        var (_, other) = shares.CreateForFolder("Other", new("Other", false, null, null));
+        var (_, drafts) = shares.CreateForFolder("Drafts", new("Drafts", false, null, null));
+
+        // Renaming a folder closes its links and the links to folders under it, so a new folder at the old path stays private.
+        library.Rename(new("Science", "Physics"));
+        library.CreateFolder(new("", "Science"));
+        library.CreateFolder(new("Science", "Databases"));
+        Guid secret = Guid.NewGuid();
+        fixture.Write("Science/Databases/Private.md", $"---\nid: {secret}\n---\n# Private\n");
+        library.Refresh();
+        foreach (var token in new[] { science, databases })
+        {
+            Assert.Equal(404, (await OnShareListener(factory, "/v1/shared/" + token)).Response.StatusCode);
+            Assert.Equal(404, (await OnShareListener(factory, $"/v1/shared/{token}/notes/{secret}")).Response.StatusCode);
+        }
+        Assert.Equal(200, (await OnShareListener(factory, "/v1/shared/" + other)).Response.StatusCode);
+
+        // Moving and deleting do the same.
+        library.Move(new("Other", "Physics"));
+        library.CreateFolder(new("", "Other"));
+        Assert.Equal(404, (await OnShareListener(factory, "/v1/shared/" + other)).Response.StatusCode);
+        library.Delete(new("Drafts", true));
+        library.CreateFolder(new("", "Drafts"));
+        Assert.Equal(404, (await OnShareListener(factory, "/v1/shared/" + drafts)).Response.StatusCode);
+        Assert.DoesNotContain(shares.ListAll(), share => share.Folder is not null);
     }
 }

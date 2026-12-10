@@ -205,9 +205,11 @@ export function ItemMenu({
       ))}
     </>
   );
+  // The share dialog sits first in both layouts, so crossing the breakpoint keeps it (and a link it just made) mounted.
   if (mobile)
     return (
       <>
+        {shareDialog}
         <IconButton
           label={`Actions for ${entry.name}`}
           aria-haspopup="dialog"
@@ -230,11 +232,11 @@ export function ItemMenu({
             {actions}
           </div>
         </Modal>
-        {shareDialog}
       </>
     );
   return (
     <>
+    {shareDialog}
     <Menu.Root>
       <Menu.Trigger asChild>
         <IconButton label={`Actions for ${entry.name}`}>
@@ -337,7 +339,6 @@ export function ItemMenu({
         </Menu.Content>
       </Menu.Portal>
     </Menu.Root>
-    {shareDialog}
     </>
   );
 }

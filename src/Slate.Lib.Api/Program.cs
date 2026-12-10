@@ -146,7 +146,7 @@ app.UseForwardedHeaders();
 app.Logger.LogInformation("Reading library at {LibraryRoot}", paths.Root);
 try
 {
-    _ = app.Services.GetRequiredService<LibraryStore>();
+    NoteShareEndpoints.CloseLinksWhenFoldersMove(app.Services.GetRequiredService<LibraryStore>(), app.Services.GetRequiredService<NoteShareStore>());
     if (!tokens.Load().Any(device => device.RevokedAt is null))
         app.Logger.LogWarning("No active devices are configured. API access remains denied until --create-device-token is run.");
 }

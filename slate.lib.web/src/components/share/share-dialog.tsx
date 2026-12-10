@@ -156,7 +156,11 @@ export function ShareDialog({ target, onClose }: { target: ShareTarget; onClose:
           ) : shares.error ? (
             <ErrorMessage error={shares.error} retry={() => shares.refetch()} />
           ) : shares.data.length === 0 ? (
-            <p className="muted">Nobody else can open this {folder ? "folder" : "note"}.</p>
+            <p className="muted">
+              {folder
+                ? "No links to this folder. A link to a folder above it that includes subfolders can still open it."
+                : "No direct links to this note. A link to a folder it sits in can still open it."}
+            </p>
           ) : (
             <ul>
               {shares.data.map((share) => (

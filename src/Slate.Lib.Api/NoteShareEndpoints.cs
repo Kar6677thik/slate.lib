@@ -105,7 +105,7 @@ public static class NoteShareEndpoints
             if (shares.Open(token, count) is not { } share) return Closed();
             if (share.Folder is { } folder)
             {
-                if (!SafeFolderExists(library, folder)) return Closed();
+                if (!SafeFolderExists(library, folder)) { shares.Revoke(share.Id); return Closed(); }
                 var notes = library.NotesIn(folder, share.IncludeSubfolders)
                     .Select(entry => new SharedFolderNote(entry.Id!.Value, entry.Title ?? entry.Name, Subfolder(folder, entry.Path)))
                     .ToArray();
@@ -139,7 +139,8 @@ public static class NoteShareEndpoints
     /// </summary>
     private static (NoteShare Share, LibraryNote Note)? FolderNote(LibraryStore library, NoteShareStore shares, string token, Guid noteId)
     {
-        if (shares.Open(token, count: false) is not { Folder: { } folder } share || !SafeFolderExists(library, folder)) return null;
+        if (shares.Open(token, count: false) is not { Folder: { } folder } share) return null;
+        if (!SafeFolderExists(library, folder)) { shares.Revoke(share.Id); return null; }
         return Read(library, noteId) is { } note && InFolder(share, note.Path) ? (share, note) : null;
     }
 
@@ -164,6 +165,18 @@ public static class NoteShareEndpoints
             return Results.File(item.Path, item.Metadata.ContentType, item.Metadata.InlineImage ? null : item.Metadata.OriginalFilename, enableRangeProcessing: true);
         }
         catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException or InvalidDataException) { return Closed(); }
+    }
+
+    /// <summary>
+    /// Folder links close for good when their folder is renamed, moved or deleted, here and on every later reread of the
+    /// library, so a folder made later at the old path never opens to an old link. Links whose folder vanished while the
+    /// server was down close now.
+    /// </summary>
+    public static void CloseLinksWhenFoldersMove(LibraryStore library, NoteShareStore shares)
+    {
+        library.FoldersChanged += gone => shares.CloseFolders(gone, folder => SafeFolderExists(library, folder));
+        try { shares.CloseFolders(null, folder => SafeFolderExists(library, folder)); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException) { }
     }
 
     private static void RequireFolder(LibraryStore library, string folder)
