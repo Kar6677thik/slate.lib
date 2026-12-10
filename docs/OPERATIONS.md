@@ -169,7 +169,7 @@ When the Windows certificate approaches expiry, obtain a replacement for the sam
 
 ## Backup and restore
 
-The daily CronJob scales Slate to zero, waits for the pod to release the data root, and backs up the files (tag `slate-files`). It then dumps the library database (tag `slate-db`, file `/slate.dump`), restores the prior replica count, and runs retention (`7 daily`, `4 weekly`, `6 monthly`), prune and `restic check`. It records status and restores the replica count even on failure. Every snapshot uses `--host slate`, because the repository is shared with other services. The monthly `slate-restore-drill` CronJob restores the newest backups into scratch space and fails if they're stale, missing or unreadable. See docs/STORAGE.md for the database side and its manual restore.
+The daily CronJob scales Slate to zero, waits for the pod to release the data root, and backs up the files (tag `slate-files`). It then dumps the library database (tag `slate-db`, file `/slate.dump`), restores the prior replica count, and runs retention (`7 daily`, `4 weekly`, `6 monthly`), prune and `restic check`. It records status and restores the replica count even on failure. Every snapshot uses `--host slate`, which keeps retention and `latest` away from older snapshots in the same repository that were made by the host-level backup. The monthly `slate-restore-drill` CronJob restores the newest backups into scratch space and fails if they're stale, missing or unreadable. See docs/STORAGE.md for the database side and its manual restore.
 
 Run the drill on demand:
 

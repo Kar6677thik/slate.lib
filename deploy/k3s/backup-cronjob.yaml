@@ -1,4 +1,4 @@
-# Nightly: Slate's files and its database into the shared restic repository (docs/STORAGE.md).
+# Nightly: Slate's files and its database into Slate's restic repository (docs/STORAGE.md).
 apiVersion: batch/v1
 kind: CronJob
 metadata:
