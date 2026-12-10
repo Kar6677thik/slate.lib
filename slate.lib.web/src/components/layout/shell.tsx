@@ -411,19 +411,6 @@ export function Shell({
                     <span className="search-trigger-label">Search</span>
                     <kbd>Ctrl K</kbd>
                   </button>
-                  <button
-                    className="ai-switch"
-                    role="switch"
-                    aria-label="AI features"
-                    aria-checked={prefs.aiEnabled}
-                    onClick={() => set({ aiEnabled: !prefs.aiEnabled })}
-                    title="Show or hide AI tools in this browser"
-                  >
-                    <span>AI</span>
-                    <span className="switch-track" aria-hidden="true">
-                      <span />
-                    </span>
-                  </button>
                   {w.active && (
                     <IconButton
                       label="Toggle details"
@@ -521,20 +508,31 @@ export function Shell({
               <option value="system">System</option>
             </select>
           </label>
-          <label className="checkbox-label">
-            <input
-              type="checkbox"
-              checked={prefs.aiEnabled}
-              onChange={(e) => set({ aiEnabled: e.target.checked })}
-            />
-            AI features
-          </label>
-          <p className="fine-print">
-            Show AI tools and suggestions in this browser. Turning them off uses
-            keyword search and stops automatic analysis requests from this
-            client. Server indexing settings stay separate.
-          </p>
           <PreferencesForm />
+          <h3 className="section-label">AI</h3>
+          <div className="settings-switch-row">
+            <div>
+              <span id="ai-features-label">AI features</span>
+              <p className="fine-print">
+                Off by default. Turn on to show Ask Slate, meaning search,
+                knowledge analysis, and the other AI tools in this browser.
+                While off, this browser makes no AI requests. Reading and
+                comments work the same either way.
+              </p>
+            </div>
+            <button
+              type="button"
+              className="ai-switch"
+              role="switch"
+              aria-labelledby="ai-features-label"
+              aria-checked={prefs.aiEnabled}
+              onClick={() => set({ aiEnabled: !prefs.aiEnabled })}
+            >
+              <span className="switch-track" aria-hidden="true">
+                <span />
+              </span>
+            </button>
+          </div>
           {prefs.aiEnabled && <IntelligenceSettings />}
           {settingsExtra}
           <Button

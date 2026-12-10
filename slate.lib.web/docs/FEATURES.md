@@ -22,7 +22,7 @@ Meaning search is optional and disabled until the server operator configures it.
 
 ## Ask Slate
 
-Ask Slate is a read-only research workspace over the existing hybrid retrieval layer. It supports explicit scopes for the entire library, current note, current folder, deterministically identified top-level project folder, selected open notes, and selected editor/reader text. The active scope is always visible. It is available from the top bar, activity rail, editor selection action, and intentional Command Center commands; ordinary Command Center text never invokes generation.
+Ask Slate is a read-only research workspace over the existing hybrid retrieval layer. It supports explicit scopes for the entire library, current note, current folder, deterministically identified top-level project folder, selected open notes, and selected editor/reader text. The active scope is always visible. When AI features are on (Settings → AI; off by default), it is available from the activity rail, editor selection action, and intentional Command Center commands; ordinary Command Center text never invokes generation.
 
 Strict Library is the default policy. It answers only from retrieved Slate excerpts and returns an insufficient-evidence response when the source pack is weak or empty. General + Library renders separate **From your library** and **General context** sections. Answers stream into a source-oriented research view with validated citation links, excerpts, note paths and headings, Open note, Open in tab, Copy link, Stop, Retry, Copy answer, New conversation, and Clear controls.
 

@@ -554,6 +554,5 @@ kbd {
 @container document (max-width: 620px) {
   .search-trigger { min-width: 0; }
   .search-trigger kbd, .search-trigger-label { display: none; }
-  .ai-switch > span:first-child { display: none; }
   .app-shell .workspace-topbar .document-tab { min-width: 96px; }
 }

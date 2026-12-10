@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
-import { connect, first, mockSlate, openNote } from "./fixture";
+import { connect, first, mockSlate, openNote, toggleAiFeatures } from "./fixture";
 
 test("one top tab bar, one global search, and contextual close buttons", async ({
   page,
@@ -39,16 +39,34 @@ test("one top tab bar, one global search, and contextual close buttons", async (
   expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
 });
 
+test("AI features start off, live only in Settings, and stay out of the top bar", async ({
+  page,
+}) => {
+  await mockSlate(page, { aiFeatures: false });
+  await connect(page);
+  await openNote(page);
+  const header = page.locator(".workspace-topbar");
+  await expect(header.getByRole("switch")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "AI tools" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Ask about selection" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Search your library" }).click();
+  await page.getByRole("combobox").fill("> AI features");
+  await expect(page.getByRole("option", { name: /AI features/ })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Workspace menu" }).click();
+  await page.getByRole("menuitem", { name: "Settings", exact: true }).click();
+  await expect(page.getByRole("switch", { name: "AI features" })).not.toBeChecked();
+  await expect(page.getByRole("heading", { name: "Meaning search" })).toHaveCount(0);
+});
+
 test("AI visibility persists, disables automatic analysis, and keeps keyword search usable", async ({
   page,
 }) => {
   await mockSlate(page);
   await connect(page);
   await openNote(page);
-  await page.getByRole("switch", { name: "AI features", exact: true }).click();
-  await expect(
-    page.getByRole("switch", { name: "AI features" }),
-  ).not.toBeChecked();
+  await expect(page.getByRole("button", { name: "AI tools" })).toBeVisible();
+  await toggleAiFeatures(page);
   await expect(page.getByRole("button", { name: "AI tools" })).toHaveCount(0);
   await expect(
     page.getByRole("button", { name: "Ask about selection" }),
@@ -60,9 +78,7 @@ test("AI visibility persists, disables automatic analysis, and keeps keyword sea
   });
   await page.reload();
   await expect(page.getByRole("article")).toBeVisible();
-  await expect(
-    page.getByRole("switch", { name: "AI features" }),
-  ).not.toBeChecked();
+  await expect(page.getByRole("button", { name: "AI tools" })).toHaveCount(0);
   await page.getByRole("button", { name: "Search your library" }).click();
   await page.getByRole("combobox").fill("Library architecture");
   await expect(
@@ -77,7 +93,7 @@ test("AI visibility persists, disables automatic analysis, and keeps keyword sea
     page.getByRole("heading", { name: "Library", exact: true }),
   ).toBeVisible();
   expect(calls).toEqual([]);
-  await page.getByRole("switch", { name: "AI features" }).click();
+  await toggleAiFeatures(page);
   await expect(page.getByRole("button", { name: "AI tools" })).toBeVisible();
   await page.getByRole("button", { name: "AI tools" }).click();
   await page.getByRole("menuitem", { name: "Ask Slate", exact: true }).click();
@@ -174,10 +190,8 @@ test("turning AI off preserves a note opened from an intelligence workspace", as
   await connect(page);
   await page.goto(`/?view=evolution&note=${first}`);
   await expect(page.getByRole("article")).toBeVisible();
-  await page.getByRole("switch", { name: "AI features" }).click();
-  await expect(
-    page.getByRole("switch", { name: "AI features" }),
-  ).not.toBeChecked();
+  await toggleAiFeatures(page);
+  await expect(page.getByRole("button", { name: "AI tools" })).toHaveCount(0);
   await expect(page.getByRole("article")).toBeVisible();
   await expect(
     page.getByRole("tab", { name: "Library architecture" }),

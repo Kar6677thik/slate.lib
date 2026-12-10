@@ -67,7 +67,7 @@ import { openAskSlate } from "@/components/ask/ask-slate";
 import { usePreferences } from "@/lib/storage/preferences";
 
 export function useCommandRegistry() {
-  const { prefs, set } = usePreferences();
+  const { prefs } = usePreferences();
   const api = useApi();
   const cache = useQueryClient();
   const workspace = useWorkspace();
@@ -1066,14 +1066,6 @@ export function useCommandRegistry() {
         execute: () => workspace.setSettingsOpen(true),
       },
     ];
-    result.push({
-      id: "appearance.ai",
-      title: prefs.aiEnabled ? "Turn AI features off" : "Turn AI features on",
-      icon: BrainCircuit,
-      keywords: ["AI", "intelligence", "toggle"],
-      group: "Appearance",
-      execute: () => set({ aiEnabled: !prefs.aiEnabled }),
-    });
     return prefs.aiEnabled
       ? result
       : result.filter(
@@ -1095,7 +1087,6 @@ export function useCommandRegistry() {
     local,
     projectContext,
     prefs.aiEnabled,
-    set,
     runtime,
     setTheme,
     theme,

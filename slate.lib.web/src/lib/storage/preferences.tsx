@@ -28,7 +28,7 @@ export const readerWidths = [
   [860, "Wide"],
 ] as const;
 const defaults: Preferences = {
-  aiEnabled: true,
+  aiEnabled: false,
   fontSize: 15,
   lineNumbers: true,
   wrap: true,
@@ -50,7 +50,9 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
     try {
       const p = JSON.parse(localStorage.getItem("slate.preferences") ?? "{}");
       setPrefs({
-        aiEnabled: p.aiEnabled !== false,
+        // AI tools are opt-in. Stored as aiOptIn so browsers that only ever saw the old
+        // on-by-default aiEnabled start with AI off.
+        aiEnabled: p.aiOptIn === true,
         fontSize: Math.min(22, Math.max(12, Number(p.fontSize) || 15)),
         lineNumbers: p.lineNumbers !== false,
         wrap: p.wrap !== false,
@@ -68,7 +70,8 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
           setPrefs((p) => {
             const next = { ...p, ...patch };
             try {
-              localStorage.setItem("slate.preferences", JSON.stringify(next));
+              const { aiEnabled, ...rest } = next;
+              localStorage.setItem("slate.preferences", JSON.stringify({ ...rest, aiOptIn: aiEnabled }));
             } catch {}
             return next;
           });

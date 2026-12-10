@@ -69,6 +69,15 @@
   border-left: 1px solid var(--border);
   flex-shrink: 0;
 }
+.settings-switch-row {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+  justify-content: space-between;
+}
+.settings-switch-row .fine-print {
+  margin-top: 4px;
+}
 .ai-switch {
   display: inline-flex;
   gap: 6px;
@@ -255,11 +264,6 @@ html .modal:has(.command-center) .command-result.active {
     height: 38px;
     min-height: 38px;
   }
-  .ai-switch {
-    padding: 0 4px;
-    gap: 4px;
-    min-height: 38px;
-  }
   .workspace-actions > button[aria-label="Toggle details"] {
     display: none;
   }
@@ -354,9 +358,6 @@ html .modal:has(.command-center) .command-result.active {
   }
 }
 @media (max-width: 359px) {
-  .ai-switch > span:first-child {
-    display: none;
-  }
   .app-shell .workspace-topbar .document-tab {
     min-width: 95px;
     max-width: 132px;
