@@ -50,7 +50,7 @@ Optional real integration is **read-only** and skipped unless `SLATE_TEST_SERVER
 - One search icon opens a floating window. Ctrl/Cmd+K also opens it; filters, pagination, and saved searches stay inside that window.
 - Desktop: resizable library and document panes; optional details pane; light/dark/system themes. Workspace menu contains settings, theme, and less frequent actions.
 - Mobile: full-page notes, three core navigation destinations, capture, and an optional AI menu. Library and document details open in dismissible sheets.
-- The AI switch is a persistent browser preference. Turning it off hides intelligence commands and suggestions, uses keyword search, and skips automatic client analysis requests. It does not change server indexing or other clients.
+- AI features are off by default and switched on per browser in Settings → AI. While off, intelligence commands and suggestions are hidden, search is keyword-only, and the browser runs no automatic analysis; saves still send change notifications so the server index stays current. Reading and comments are unaffected. The switch does not change server indexing or other clients.
 - Editing: CodeMirror, Write/Read/Split, formatting, paste/drop/file uploads, explicit revision-protected saves.
 - Reading: GFM, tables/tasks, syntax-highlighted code, callouts, math, diagrams, links and authenticated assets. Arbitrary HTML and external images are not loaded.
 - Comments: select text in Read mode and choose **Ask about this** to leave a question on that passage, or use the Discussion section under every note. Agents answer through MCP with a reply or a linked page. Resolved threads stay visible; **Hide** tucks one away. See `../docs/COMMENTS.md`.

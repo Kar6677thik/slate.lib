@@ -1,4 +1,4 @@
-import type { Page, Route } from "@playwright/test";
+import { expect, type Page, type Route } from "@playwright/test";
 import type { Note, Asset } from "../src/lib/api/contracts";
 import { smartLinkHash } from "../src/lib/intelligence/smart-links";
 import type { LibraryHealthItem } from "../src/lib/intelligence/health";
@@ -9,7 +9,16 @@ export const first = "00000000-0000-4000-8000-000000000001",
 const recentCommit = new Date(Date.now() - 6 * 86_400_000).toISOString();
 export const libraryId = "10000000-0000-4000-8000-000000000001";
 export const scope = "https://fixture.slate.test:" + libraryId;
-export async function mockSlate(page: Page, options: { generationEnabled?: boolean; healthPartialFailure?: boolean; semanticEnabled?: boolean; postgresAvailable?: boolean } = {}) {
+export async function mockSlate(page: Page, options: { generationEnabled?: boolean; healthPartialFailure?: boolean; semanticEnabled?: boolean; postgresAvailable?: boolean; aiFeatures?: boolean } = {}) {
+  // AI tools are opt-in in the app. Most specs exercise them, so a fresh test browser opts in
+  // unless the spec asks for the real first-run default. Only an empty store is seeded, so a
+  // choice the test makes survives reloads.
+  if (options.aiFeatures !== false)
+    await page.addInitScript(() => {
+      try {
+        if (!localStorage.getItem("slate.preferences")) localStorage.setItem("slate.preferences", JSON.stringify({ aiOptIn: true }));
+      } catch {}
+    });
   const notes = new Map<string, Note>([
     [
       first,
@@ -829,4 +838,12 @@ export async function openNote(page: Page) {
 export async function noteAction(page: Page, name: string) {
   await page.locator(".note-toolbar").getByRole("button", { name: /^Actions for / }).click();
   await page.getByRole("menuitem", { name, exact: true }).click();
+}
+/** Flips the AI features switch in Settings, then closes Settings. */
+export async function toggleAiFeatures(page: Page) {
+  await page.getByRole("button", { name: "Workspace menu" }).click();
+  await page.getByRole("menuitem", { name: "Settings", exact: true }).click();
+  await page.getByRole("switch", { name: "AI features" }).click();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog", { name: "Settings" })).toHaveCount(0);
 }
