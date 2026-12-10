@@ -98,7 +98,8 @@ jobs:
         run: pnpm --dir slate.lib.web check
 
   web-e2e:
-    runs-on: ubuntu-latest
+    # Pinned: Playwright's --with-deps installs font packages that Ubuntu 26.04 (now ubuntu-latest) no longer ships.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
