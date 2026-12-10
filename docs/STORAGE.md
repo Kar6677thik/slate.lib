@@ -73,13 +73,16 @@ Backups will go to the same restic repository as the other services, so there's 
 - **Monthly restore drill.** A second CronJob restores the latest dump into a scratch database. It checks that `schema_migrations` is at the expected version and that item counts are non-zero, then drops the scratch database. A failed drill fails the job, and that failure shows up in cluster monitoring.
 - **Manual restore.**
   1. Scale the API to 0.
-  2. Restore the latest dump into the library database:
+  2. Restore the latest dump into the library database. With `pipefail`, a failed `restic dump` fails the whole pipeline. `--single-transaction --exit-on-error` makes a failed restore roll back instead of leaving half the database restored:
 
      ```bash
+     set -o pipefail
      restic dump --tag slate-db latest /slate.dump \
-       | pg_restore --clean --if-exists --no-owner --dbname "$DATABASE_URL"
+       | pg_restore --clean --if-exists --no-owner --single-transaction --exit-on-error --dbname "$DATABASE_URL" \
+       && echo "restore ok"
      ```
 
+     Go on only if it prints `restore ok`. Otherwise leave the API at 0 and investigate.
   3. Scale the API back up.
   4. Check that `/v1/database` reports `Ready`.
 
