@@ -199,8 +199,14 @@ public sealed partial class GitSyncService
 
     private async Task<SyncDecision> SynchronizeUnderWriterLockAsync(string remoteRef, string remote, bool stage, CancellationToken cancellationToken)
     {
-        if (stage || HasPending) await CommitPendingCoreAsync(cancellationToken);
         var local = await HeadAsync("HEAD", cancellationToken) ?? throw new InvalidOperationException("The Library repository has no local commit.");
+        // An idle pass may skip staging only when there is nothing to import or push. Anything else
+        // checkpoints local edits first, so an unstaged edit can never collide with a fast-forward.
+        if (stage || HasPending || local != remote)
+        {
+            await CommitPendingCoreAsync(cancellationToken);
+            local = await HeadAsync("HEAD", cancellationToken) ?? local;
+        }
         if (local == remote) return new("Equal", false, false, [], local);
         if (await IsAncestorAsync(remote, local, cancellationToken)) return new("Ahead", false, false, [], local);
         if (!await IsAncestorAsync(local, remote, cancellationToken)) return new("Diverged", false, false, [], local);
@@ -208,7 +214,13 @@ public sealed partial class GitSyncService
         var changed = await ChangedMarkdownPathsAsync(local, remote, cancellationToken);
         await RunRequiredAsync(["update-ref", "refs/slate/import-safety", local], cancellationToken);
         WritePendingImport(new(local, remote));
-        await RunRequiredAsync(["merge", "--ff-only", remoteRef], cancellationToken);
+        try { await RunRequiredAsync(["merge", "--ff-only", remoteRef], cancellationToken); }
+        catch
+        {
+            // If nothing moved there is no import to recover, and a stale record would block the next start.
+            if (await HeadAsync("HEAD", default) == local) CompletePendingImport();
+            throw;
+        }
         var normalized = LibrarySetup.Initialize(paths) > 0;
         CompletePendingImport();
         logger.LogInformation("Remote Git fast-forward imported {Count} changed Markdown paths.", changed.Count);

@@ -37,7 +37,7 @@ public sealed class LibraryPerformance(ITestOutputHelper output)
         output.WriteLine($"startup (cold index): {clock.ElapsedMilliseconds} ms");
 
         var random = new Random(7);
-        Report("list folder (~100 notes)", 20, () => store.List($"Area {random.Next(30)}", 0));
+        Report("list folder (~100 notes)", 20, () => store.List($"Area {random.Next(Math.Min(count, 30))}", 0));
         Report("read note", 500, () => store.Read(ids[random.Next(count)]));
         Report("save note", 40, () =>
         {

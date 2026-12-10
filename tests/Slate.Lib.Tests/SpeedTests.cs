@@ -70,6 +70,27 @@ public sealed class SpeedTests
     }
 
     [Fact]
+    public void ReopeningClearsBacklinkFlagsTheIndexKeptButNoLongerHolds()
+    {
+        using var f = new TestLibrary();
+        var path = Path.Combine(f.DerivedRoot, "search");
+        Guid a = Guid.NewGuid(), b = Guid.NewGuid();
+        var notes = new[] { Note(a, "A.md", "# A\n\n[[B]]", 1), Note(b, "B.md", "# B", 1) };
+        using (var first = new SearchIndex(path))
+        {
+            first.Reconcile(notes);
+            first.UpdateBacklinks([b]);
+            Assert.DoesNotContain(first.Search("", 0, 20, "orphans").Results, x => x.Id == b);
+        }
+
+        // As if the save that removed A's link was lost before its commit: the index still flags B.
+        using var reopened = new SearchIndex(path);
+        reopened.Reconcile(notes);
+        reopened.UpdateBacklinks([]);
+        Assert.Contains(reopened.Search("", 0, 20, "orphans").Results, x => x.Id == b);
+    }
+
+    [Fact]
     public void SavesAreSearchableImmediatelyAndSurviveAReopen()
     {
         using var f = new TestLibrary();

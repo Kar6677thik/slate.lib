@@ -46,7 +46,13 @@ if (command == "--initialize-library")
     return;
 }
 var derivedRoot = Path.GetFullPath(builder.Configuration["Data:DerivedPath"] ?? "../../.local/derived", builder.Environment.ContentRootPath);
-try { Directory.CreateDirectory(derivedRoot); }
+try
+{
+    Directory.CreateDirectory(derivedRoot);
+    var probe = Path.Combine(derivedRoot, ".write-probe-" + Guid.NewGuid().ToString("N"));
+    File.WriteAllBytes(probe, []);
+    File.Delete(probe);
+}
 catch (Exception exception) when (exception is UnauthorizedAccessException or IOException)
 {
     // Derived data is disposable, so an unwritable location costs a rebuild per restart, not an outage.

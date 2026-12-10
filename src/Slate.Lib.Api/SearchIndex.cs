@@ -58,6 +58,9 @@ public sealed class SearchIndex : IDisposable
         directory = FSDirectory.Open(new DirectoryInfo(indexPath));
         writer = new IndexWriter(directory, new IndexWriterConfig(Version, analyzer) { OpenMode = OpenMode.CREATE_OR_APPEND });
         readers = new SearcherManager(writer, true, null);
+        // Start from the backlink flags the index already holds, so the first UpdateBacklinks also
+        // clears flags that went stale (for example, a save whose commit a crash lost).
+        withBacklinks = IdsMatching(new TermQuery(new Term("has", "backlinks")));
         State = "Ready";
     }
 
@@ -162,6 +165,20 @@ public sealed class SearchIndex : IDisposable
                     document.Get("revision"));
             }).ToArray();
             return new(queryText, page, pageSize, hits.TotalHits, results, SearchVersion);
+        }
+        finally { readers.Release(searcher); }
+    }
+
+    private HashSet<Guid> IdsMatching(Query query)
+    {
+        var result = new HashSet<Guid>();
+        var searcher = readers.Acquire();
+        try
+        {
+            if (searcher.IndexReader.MaxDoc == 0) return result;
+            foreach (var hit in searcher.Search(query, searcher.IndexReader.MaxDoc).ScoreDocs)
+                result.Add(Guid.Parse(searcher.Doc(hit.Doc).Get("id")));
+            return result;
         }
         finally { readers.Release(searcher); }
     }
