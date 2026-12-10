@@ -32,8 +32,8 @@ run "${source_db[@]}" --entrypoint psql "$image" -v ON_ERROR_STOP=1 -q \
 
 echo "--- back up files and database"
 run --entrypoint restic "$image" init
-run --entrypoint restic "$image" backup --host slate --tag slate-files /data/library /data/auth
-run "${source_db[@]}" --entrypoint slate-db-backup "$image"
+run --entrypoint restic "$image" backup --host slate --tag slate-files --tag run-ci1 /data/library /data/auth
+run "${source_db[@]}" -e BACKUP_RUN_TAG=run-ci1 --entrypoint slate-db-backup "$image"
 [ "$(snapshots slate-db)" -eq 1 ] || { echo "expected one database snapshot"; exit 1; }
 
 echo "--- a failed dump must not leave a snapshot behind"
@@ -43,10 +43,14 @@ if run -e PGHOST=127.0.0.1 -e PGPORT=5432 -e PGUSER=slate -e PGPASSWORD=wrong -e
 fi
 [ "$(snapshots slate-db)" -eq 1 ] || { echo "a failed dump created a snapshot"; exit 1; }
 
+echo "--- a newer file snapshot without its database half (a half-failed night)"
+run --entrypoint restic "$image" backup --host slate --tag slate-files --tag run-ci2 /data/library /data/auth
+
 drill=(-e PGHOST=127.0.0.1 -e PGPORT=5433 -e PGUSER=postgres --entrypoint slate-restore-drill)
 
-echo "--- the restore drill passes"
-run "${drill[@]}" -e DRILL_MIN_ITEMS=1 "$image"
+echo "--- the restore drill passes, using the newest complete set rather than the newest file snapshot"
+run "${drill[@]}" -e DRILL_MIN_ITEMS=1 "$image" | tee "$work/drill.log"
+grep -q "Restore drill passed for run-ci1" "$work/drill.log" || { echo "the drill did not use the complete set run-ci1"; exit 1; }
 
 echo "--- the restore drill fails when the restored data falls short"
 if run "${drill[@]}" -e DRILL_MIN_ITEMS=2 "$image"; then

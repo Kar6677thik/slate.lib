@@ -216,7 +216,7 @@ The repository also contains `scripts/Test-DisasterRecovery.ps1`, which makes a 
 | Git deploy key and known hosts | `slate-git-ssh` Kubernetes Secret | Rotate key; sync unavailable until replaced |
 | GHCR read token | `slate-registry` Kubernetes Secret | Rotate; existing pod runs but cannot pull new images |
 | Restic repository/password/object credentials | `slate-backup` Secret plus separate recovery copy | Exposure reveals backup access; loss can make recovery impossible |
-| Library database password | `slate-postgres` Secret (`password`, `connection-string`) | Rotate with `ALTER ROLE` and update the Secret; the API reports the database Unavailable until both match |
+| Library database password | `slate-postgres` Secret (`password`, `connection-string`) | Rotate with `ALTER ROLE`, update both Secret keys, then `kubectl -n slate rollout restart deployment/slate` and `rollout status`: the API reads the variable only at startup. The API checks the database only at startup, so a running API can keep reporting `Ready` while the password is wrong; check `/v1/database` after the restart |
 | Windows PFX/password | GitHub Actions secrets plus offline recovery copy | Loss breaks trusted Windows update continuity |
 | Android keystore/alias/passwords | GitHub Actions secrets plus offline recovery copy | Loss prevents upgrades under the same Android package identity |
 | Tailscale OAuth client | GitHub Actions secrets, tag restricted | Rotate and audit tailnet ACLs |
