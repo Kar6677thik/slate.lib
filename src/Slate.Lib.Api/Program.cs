@@ -48,10 +48,13 @@ if (command == "--initialize-library")
 var derivedRoot = Path.GetFullPath(builder.Configuration["Data:DerivedPath"] ?? "../../.local/derived", builder.Environment.ContentRootPath);
 try
 {
-    Directory.CreateDirectory(derivedRoot);
-    var probe = Path.Combine(derivedRoot, ".write-probe-" + Guid.NewGuid().ToString("N"));
-    File.WriteAllBytes(probe, []);
-    File.Delete(probe);
+    foreach (var directory in new[] { derivedRoot, Path.Combine(derivedRoot, "search"), Path.Combine(derivedRoot, "attachments") })
+    {
+        Directory.CreateDirectory(directory);
+        var probe = Path.Combine(directory, ".write-probe-" + Guid.NewGuid().ToString("N"));
+        File.WriteAllBytes(probe, []);
+        File.Delete(probe);
+    }
 }
 catch (Exception exception) when (exception is UnauthorizedAccessException or IOException)
 {

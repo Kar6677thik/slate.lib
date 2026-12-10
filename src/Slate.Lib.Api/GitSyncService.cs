@@ -214,12 +214,14 @@ public sealed partial class GitSyncService
         var changed = await ChangedMarkdownPathsAsync(local, remote, cancellationToken);
         await RunRequiredAsync(["update-ref", "refs/slate/import-safety", local], cancellationToken);
         WritePendingImport(new(local, remote));
-        try { await RunRequiredAsync(["merge", "--ff-only", remoteRef], cancellationToken); }
-        catch
+        var merge = await RunAsync(["merge", "--ff-only", remoteRef], cancellationToken, allowFailure: true);
+        if (merge.ExitCode != 0)
         {
-            // If nothing moved there is no import to recover, and a stale record would block the next start.
+            // Git has exited without moving HEAD, so there is no import to recover, and a stale record
+            // would block the next start. A cancelled or timed-out merge keeps the record: Git may still
+            // be running, and startup recovery settles it either way.
             if (await HeadAsync("HEAD", default) == local) CompletePendingImport();
-            throw;
+            throw new InvalidOperationException("Git command 'merge' failed.");
         }
         var normalized = LibrarySetup.Initialize(paths) > 0;
         CompletePendingImport();
