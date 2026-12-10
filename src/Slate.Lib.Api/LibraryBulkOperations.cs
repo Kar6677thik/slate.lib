@@ -150,6 +150,8 @@ public sealed partial class LibraryStore
             }
             if (request.RepairIncoming)
                 foreach (var repair in record.Preview.Repairs ?? []) if (Read(repair.Id).Revision != repair.Revision) throw new LibraryPreconditionException("An incoming-link source changed. Preview this move again.");
+            if (record.Preview.Operation is "move" or "rename" or "delete")
+                foreach (var item in record.Preview.Items) if (item.IsDirectory) FolderGone(item.SourcePath);
             record = record with { RepairIncoming = request.RepairIncoming, State = "applying" };
             SaveBulk(directory, record);
             try

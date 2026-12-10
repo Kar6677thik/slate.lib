@@ -39,7 +39,7 @@ export type SharedRendering = {
   notes?: SharedNoteLink[] | null;
   href?: (noteId: string) => string;
 };
-/** A destination as the reader means it: the renderer percent-encodes hrefs (Café.md arrives as Caf%C3%A9.md), the API keeps them as written. */
+/** A Markdown link's destination as written: the renderer percent-encodes hrefs (Café.md arrives as Caf%C3%A9.md), the API keeps them as written. */
 function decoded(value: string) {
   try {
     return decodeURI(value);
@@ -50,14 +50,20 @@ function decoded(value: string) {
 /**
  * The note a link points at, matching the way the reader names it: by raw text, then the whole destination
  * (target#heading), and only then the bare target, so [[Target]] never borrows an earlier [[Target#One]]'s heading.
+ * Wiki targets are compared as written ([[A B]] and [[A%20B]] are different notes); only Markdown hrefs, which the
+ * renderer encodes, are decoded first.
  */
-function matchLink<T extends { raw: string; target: string; heading?: string | null }>(links: T[] | null | undefined, target: string | null | undefined) {
+function matchLink<T extends { raw: string; target: string; heading?: string | null }>(
+  links: T[] | null | undefined,
+  target: string | null | undefined,
+  encoded: boolean,
+) {
   if (!links || target == null) return undefined;
-  const want = decoded(target);
+  const same = encoded ? (value: string) => decoded(value) === decoded(target) : (value: string) => value === target;
   return (
     links.find((l) => l.raw === target || l.raw === `[[${target}]]`) ??
-    links.find((l) => decoded(l.target + (l.heading ? "#" + l.heading : "")) === want) ??
-    links.find((l) => decoded(l.target) === want)
+    links.find((l) => same(l.target + (l.heading ? "#" + l.heading : ""))) ??
+    links.find((l) => same(l.target))
   );
 }
 const outward = /^(?:https?:|mailto:|#)/i;
@@ -236,7 +242,7 @@ export function MarkdownBody({
               : href;
             // A shared page opens only the notes its link covers; links to the rest of the library read as plain text.
             if (shared && !outward.test(href ?? "")) {
-              const open = shared.href && matchLink(shared.notes, target);
+              const open = shared.href && matchLink(shared.notes, target, !wiki);
               return open ? (
                 <a className="shared-note-link" href={shared.href!(open.noteId) + (open.heading ? "#" + headingSlug(open.heading) : "")}>
                   {children}
@@ -245,7 +251,7 @@ export function MarkdownBody({
                 <span className="shared-note-ref">{children}</span>
               );
             }
-            const link = matchLink(links?.outgoing, target);
+            const link = matchLink(links?.outgoing, target, !wiki);
             if (w && (wiki || link)) {
               const byIdTarget = /^id:[0-9a-f-]{36}(?:#.*)?$/i.test(target ?? "");
               return (

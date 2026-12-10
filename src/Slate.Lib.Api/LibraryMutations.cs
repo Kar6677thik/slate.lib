@@ -159,6 +159,7 @@ public sealed partial class LibraryStore
             paths.ValidateName(name);
             var targetRelative = Join(parent, name);
             var destination = paths.Resolve(targetRelative);
+            if (isDirectory) FolderGone(request.Path);
             MovePhysical(source, destination, isDirectory);
             if (!isDirectory)
             {
@@ -171,7 +172,6 @@ public sealed partial class LibraryStore
             }
             else RewriteMovedFolderAssets(request.Path, targetRelative);
             RebuildIndex();
-            if (isDirectory) FolderGone(request.Path);
             StructuralChange();
             return Result(targetRelative, isDirectory);
         }
@@ -188,6 +188,7 @@ public sealed partial class LibraryStore
             if (isDirectory && IsSameOrDescendant(targetRelative, request.SourcePath))
                 throw new ArgumentException("A folder cannot be moved into itself or a descendant.");
             var destination = paths.Resolve(targetRelative);
+            if (isDirectory) FolderGone(request.SourcePath);
             MovePhysical(source, destination, isDirectory);
             if (isDirectory) RewriteMovedFolderAssets(request.SourcePath, targetRelative);
             else
@@ -197,7 +198,6 @@ public sealed partial class LibraryStore
                 if (rewritten != markdown) AtomicReplace(destination, rewritten);
             }
             RebuildIndex();
-            if (isDirectory) FolderGone(request.SourcePath);
             StructuralChange();
             return Result(targetRelative, isDirectory);
         }
@@ -257,6 +257,7 @@ public sealed partial class LibraryStore
                 throw new LibraryConflictException("The folder is not empty; recursive confirmation is required.");
             if (isDirectory)
             {
+                FolderGone(request.Path);
                 if (descendants.Length == 0)
                 {
                     var marker = Path.Combine(full, ".gitkeep"); if (File.Exists(marker)) File.Delete(marker);
@@ -266,7 +267,6 @@ public sealed partial class LibraryStore
             }
             else File.Delete(full);
             RebuildIndex();
-            if (isDirectory) FolderGone(request.Path);
             StructuralChange();
             return new(request.Path, isDirectory, null, count);
         }

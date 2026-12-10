@@ -254,8 +254,10 @@ public sealed partial class LibraryStore
         Interlocked.Increment(ref mutationVersion);
     }
 
-    // A move, rename or delete of a folder fails loudly if its links cannot be closed. A reread (a sync, say) does not: the
-    // shared-link reads still refuse a folder that is gone, and close its links when they can.
+    // A move, rename or delete of a folder closes its links before anything on disk changes, and stops there if they can't
+    // be closed: the folder stays put rather than leaving a link that a new folder at the old path would reopen. A reread
+    // (a sync, say) can't be stopped, so it carries on: the shared-link reads still refuse a folder that is gone, and close
+    // its links when they can.
     private void FolderGone(string relative) => FoldersChanged?.Invoke(relative);
 
     private void FoldersMayHaveChanged()

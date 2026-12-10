@@ -76,8 +76,13 @@ public static class NoteShareEndpoints
         });
         app.MapPost("/v1/folder-shares", (LibraryStore library, NoteShareStore shares, CreateFolderShareRequest request) =>
         {
-            RequireFolder(library, request.Folder);
-            var (share, token) = shares.CreateForFolder(request.Folder, request);
+            // Checked and stored under the library's writer lock, so a rename can't slip between them and leave a link to
+            // a path that is already gone (and that a new folder could take).
+            var (share, token) = library.WithWriterLock(() =>
+            {
+                RequireFolder(library, request.Folder);
+                return shares.CreateForFolder(request.Folder, request);
+            });
             return Results.Created($"/v1/shares/{share.Id:D}", new CreatedNoteShare(share, "/s/" + token));
         });
         app.MapDelete("/v1/shares/{shareId:guid}", (NoteShareStore shares, Guid shareId) =>

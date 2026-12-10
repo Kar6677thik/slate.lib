@@ -318,6 +318,14 @@ public sealed class NoteShareApiTests
         var (_, other) = shares.CreateForFolder("Other", new("Other", false, null, null));
         var (_, drafts) = shares.CreateForFolder("Drafts", new("Drafts", false, null, null));
 
+        // If the links can't be closed, the folder stays where it is.
+        Action<string?> broken = _ => throw new IOException("The share file can't be written.");
+        library.FoldersChanged += broken;
+        Assert.Throws<IOException>(() => library.Rename(new("Science", "Physics")));
+        Assert.Throws<IOException>(() => library.Delete(new("Drafts", true)));
+        library.FoldersChanged -= broken;
+        Assert.True(library.FolderExists("Science") && library.FolderExists("Drafts"));
+
         // Renaming a folder closes its links and the links to folders under it, so a new folder at the old path stays private.
         library.Rename(new("Science", "Physics"));
         library.CreateFolder(new("", "Science"));

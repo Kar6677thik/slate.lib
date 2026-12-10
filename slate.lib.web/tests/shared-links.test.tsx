@@ -32,3 +32,21 @@ it("matches a Markdown link with non-ASCII characters however the renderer encod
   expect(screen.getByRole("link", { name: "Read" })).toHaveAttribute("href", "/s/token/n/b");
   expect(screen.queryByRole("link", { name: "Broken" })).toBeNull();
 });
+
+it("keeps wiki targets as written, so [[A B]] and [[A%20B]] stay different notes", () => {
+  render(
+    <MarkdownBody
+      source={"[[A B|space]] and [[A%20B|literal]]"}
+      shared={{
+        base: "/s/token",
+        href,
+        notes: [
+          { raw: "[[A B|space]]", target: "A B", heading: null, noteId: "c" },
+          { raw: "[[A%20B|literal]]", target: "A%20B", heading: null, noteId: "d" },
+        ],
+      }}
+    />,
+  );
+  expect(screen.getByRole("link", { name: "space" })).toHaveAttribute("href", "/s/token/n/c");
+  expect(screen.getByRole("link", { name: "literal" })).toHaveAttribute("href", "/s/token/n/d");
+});
