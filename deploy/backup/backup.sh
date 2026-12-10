@@ -1,6 +1,6 @@
 #!/bin/sh
-# Nightly backup: Slate's files and its Postgres database, into the shared restic repository.
-# Every snapshot is written with --host slate, so retention and restores only ever touch Slate's own snapshots.
+# Nightly backup: Slate's files and its Postgres database, into Slate's restic repository.
+# Every snapshot is written with --host slate, so retention and "latest" only ever see this job's snapshots.
 # Both snapshots of one night share a run-<timestamp> tag. If either half fails, the half that succeeded is
 # forgotten again, so only complete file+database pairs remain for the restore drill and manual restores.
 set -eu
