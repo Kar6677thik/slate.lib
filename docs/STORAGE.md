@@ -1,0 +1,78 @@
+# Storage: moving the library to Postgres
+
+Slate's library is moving from Markdown files with Git sync and a Lucene index to a single Postgres database. This page covers the plan, the schema, and how backups and restores work. Nothing changes for readers until the cutover phase. Until then the database stays switched off unless a connection string is set.
+
+## Why
+
+- **Speed.** One indexed query replaces a file scan, a parse cache, a Lucene index and a link index that all have to agree.
+- **More kinds of content.** Images, files, tables and spreadsheets don't fit in Markdown front matter. In the database, each one is an item with a `kind` and a JSON `content` column.
+- **One source of truth.** The owner never edits files outside Slate. Notes are written through the app or by agents over MCP, so Git sync no longer earns its complexity.
+
+## Phases
+
+| Phase | What ships | Rollback |
+| --- | --- | --- |
+| 0 | Speed fixes to the current file store (done) | Revert the PR |
+| 1 | The database foundation: schema, migrations, startup, `/v1/database`, a Postgres StatefulSet, and backups with a restore drill | The database is unused, so remove it |
+| 2 | An importer from Markdown, plus shadow reads that compare database results with file results | Turn shadow reads off |
+| 3 | Cutover: reads and writes go to the database. The Markdown library stays on disk, read-only | Point the API back at the files |
+| 4 | New kinds: images and files, tables, and spreadsheets that the UI and MCP can both edit | Hide the new kinds |
+| 5 | Remove Lucene, the link index and Git sync | None needed: the database has been the source of truth since phase 3 |
+
+## Configuration
+
+| Setting | Meaning |
+| --- | --- |
+| `Database__ConnectionString` | An Npgsql connection string. When it's empty, the database is off and `/v1/database` reports `NotConfigured`. |
+
+When the API starts, it connects in the background and applies any pending migrations. If Postgres isn't reachable, it retries with backoff from 2 seconds up to 60 seconds and reports `Unavailable`. Startup never blocks on the database during phases 1 and 2.
+
+`GET /v1/database` reports `state`, `schemaVersion`, `latestSchemaVersion`, `migratedAt` and `detail`. The state is one of `NotConfigured`, `Starting`, `Ready`, `Unavailable` or `Incompatible`.
+
+## Migrations
+
+- Migrations are embedded SQL files in `src/Slate.Lib.Api/Database/Migrations`, named `NNNN_name.sql` and numbered from 1 with no gaps.
+- Each one runs in its own transaction and is recorded in `schema_migrations`.
+- A Postgres advisory lock serializes migrations, so two API pods can't both apply one.
+- If the database's schema is newer than the build, the API refuses to touch it (`Incompatible`). This stops an old image from running against a newer schema after a rollback.
+- Never edit a migration that has shipped. Add a new one instead.
+
+## Schema (migration 0001)
+
+- **`items`** holds every library entry. `kind` is `note`, `image`, `file`, `table` or `sheet`. Other columns:
+  - `path` is unique, ignoring case. `folder` is generated from `path`.
+  - `title`, `body` and `front_matter` (JSON).
+  - `content` (JSON) holds the structured data for non-note kinds.
+  - `revision`, `created_at` and `updated_at`.
+  - `search` is a generated full-text vector: the title has weight A, the body weight C.
+  - Indexes: full text (GIN), title trigrams for fuzzy matching, a tag index on `front_matter->'tags'`, and `updated_at`.
+- **`item_versions`** keeps earlier revisions of an item. Deleting the item deletes them.
+- **`folders`** holds folder paths, including empty folders. A check rejects leading, trailing or doubled slashes.
+- **`comment_threads`** and **`comments`** hold review comments. A comment's author is a `user` or an `agent`.
+- **`shares`** holds share links. Only a hash of each token is stored.
+- **`notifications`**, **`devices`**, **`assets`** and **`item_assets`** move the remaining file-based state into the database.
+
+## Running the database tests
+
+The database tests need a real Postgres. Without one, they pass without doing anything.
+
+```bash
+export SLATE_TEST_POSTGRES="Host=127.0.0.1;Port=5432;Username=slate;Password=...;Database=postgres"
+dotnet test tests/Slate.Lib.Tests --filter "FullyQualifiedName~DatabaseTests"
+```
+
+Each test creates a database named `slate_test_<random>` and drops it afterwards. CI runs these tests in the `validate-postgres` job, against the same Postgres image the cluster uses.
+
+## Backups and restores
+
+Backups go to the same restic repository as the other services, so there's one place to look.
+
+- **Nightly.** A CronJob runs `pg_dump --format=custom` and streams the output into restic with the tag `slate-db`. The same job backs up `/data` (assets, auth and state) with the tag `slate-files`. Retention: 7 daily, 4 weekly and 6 monthly snapshots, followed by `restic check`.
+- **Monthly restore drill.** A second CronJob restores the latest dump into a scratch database. It checks that `schema_migrations` is at the expected version and that item counts are non-zero, then drops the scratch database. A failed drill fails the job, and that failure shows up in cluster monitoring.
+- **Manual restore.**
+  1. Scale the API to 0.
+  2. Run `restic dump latest --tag slate-db` and pipe the output into `pg_restore --clean --if-exists`.
+  3. Scale the API back up.
+  4. Check that `/v1/database` reports `Ready`.
+
+The k3s manifests for Postgres, the backup job and the drill live in `deploy/k3s`. Secrets come from the namespace's `offsite-backup` secret and are never stored in this repository.

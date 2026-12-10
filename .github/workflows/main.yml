@@ -127,6 +127,36 @@ jobs:
           path: slate.lib.web/playwright-report
           retention-days: 7
 
+  # The library database tests, against the same Postgres major version the cluster runs.
+  validate-postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: slate
+          # A throwaway credential for this job's private service container, not a secret.
+          POSTGRES_PASSWORD: slate-ci
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U slate"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      SLATE_TEST_POSTGRES: Host=127.0.0.1;Port=5432;Username=slate;Password=slate-ci;Database=postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.401
+          cache: true
+          cache-dependency-path: "**/*.csproj"
+      - name: Test the library database
+        run: dotnet test tests/Slate.Lib.Tests/Slate.Lib.Tests.csproj --filter "FullyQualifiedName~DatabaseTests"
+
   validate-mcp-container:
     runs-on: ubuntu-latest
     steps:
@@ -141,7 +171,7 @@ jobs:
 
   publish-and-deploy:
     if: github.event_name == 'push' && needs.plan-deploy.outputs.application == 'true'
-    needs: [plan-deploy, validate, web-e2e, validate-mcp-container]
+    needs: [plan-deploy, validate, validate-postgres, web-e2e, validate-mcp-container]
     runs-on: ubuntu-latest
     permissions:
       contents: read
