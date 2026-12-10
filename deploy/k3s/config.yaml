@@ -16,7 +16,11 @@ data:
   Networking__TrustedProxyNetworks: 10.42.0.0/24
   Library__RootPath: /data/library
   Data__AssetsPath: /data/assets
-  Data__DerivedPath: /derived
+  # Derived data (search index, attachment thumbnails and text) lives on the volume so a restart
+  # reopens it instead of rebuilding. Backups skip it; the search index rebuilds itself if missing or
+  # corrupt. The directory must exist and be owned by uid 1654 (see docs/OPERATIONS.md), or the API
+  # falls back to temporary storage.
+  Data__DerivedPath: /data/derived
   Authentication__DeviceFile: /data/auth/devices.json
   Git__StatePath: /data/state/git
   Updates__ManifestPath: /data/releases/release-manifest.json

@@ -46,9 +46,22 @@ public sealed class TestLibrary : IDisposable
 
     private static void DeleteTestDirectory(string path)
     {
-        if (!Directory.Exists(path)) return;
-        foreach (var file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories)) File.SetAttributes(file, FileAttributes.Normal);
-        Directory.Delete(path, true);
+        // Web tests stop the app host on its own thread, so the search index may still be closing
+        // (finishing merges and its final commit) for a few seconds after the test body ends on a slow runner.
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                if (!Directory.Exists(path)) return;
+                foreach (var file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories)) File.SetAttributes(file, FileAttributes.Normal);
+                Directory.Delete(path, true);
+                return;
+            }
+            catch (Exception exception) when (attempt < 100 && exception is IOException or UnauthorizedAccessException)
+            {
+                Thread.Sleep(100);
+            }
+        }
     }
 }
 

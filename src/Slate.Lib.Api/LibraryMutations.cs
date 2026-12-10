@@ -415,8 +415,9 @@ public sealed partial class LibraryStore
     private void RebuildIndex()
     {
         notes.Clear();
+        cache.Clear();
         assetNoteIndex.Clear();
         assetReferences.Clear();
-        foreach (var relative in Discover(paths)) Register(relative, ReadFile(relative));
+        foreach (var relative in Discover(paths)) Load(relative);
     }
 }

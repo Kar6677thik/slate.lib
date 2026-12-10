@@ -26,6 +26,9 @@ public sealed class SearchIndex : IDisposable
     private long searchVersion;
     private readonly Dictionary<Guid, LibraryNote> sources = [];
     private HashSet<Guid> withBacklinks = [];
+    private readonly Timer commitTimer;
+    private bool uncommitted, disposed;
+    private static readonly TimeSpan CommitDelay = TimeSpan.FromSeconds(5);
     public string State { get; private set; } = "Initializing";
     public long SearchVersion => Interlocked.Read(ref searchVersion);
     public string IndexPath => indexPath;
@@ -33,6 +36,7 @@ public sealed class SearchIndex : IDisposable
     public SearchIndex(string indexPath)
     {
         this.indexPath = Path.GetFullPath(indexPath);
+        commitTimer = new Timer(_ => CommitPending());
         OpenRecovering();
     }
 
@@ -54,6 +58,9 @@ public sealed class SearchIndex : IDisposable
         directory = FSDirectory.Open(new DirectoryInfo(indexPath));
         writer = new IndexWriter(directory, new IndexWriterConfig(Version, analyzer) { OpenMode = OpenMode.CREATE_OR_APPEND });
         readers = new SearcherManager(writer, true, null);
+        // Start from the backlink flags the index already holds, so the first UpdateBacklinks also
+        // clears flags that went stale (for example, a save whose commit a crash lost).
+        withBacklinks = IdsMatching(new TermQuery(new Term("has", "backlinks")));
         State = "Ready";
     }
 
@@ -125,7 +132,7 @@ public sealed class SearchIndex : IDisposable
             sources.Clear();
             var count = 0;
             foreach (var note in notes) { sources[note.Id] = note; writer.AddDocument(BuildDocument(note)); count++; }
-            writer.Commit();
+            writer.Commit(); uncommitted = false;
             readers.MaybeRefreshBlocking();
             Interlocked.Increment(ref searchVersion);
             State = "Ready";
@@ -158,6 +165,20 @@ public sealed class SearchIndex : IDisposable
                     document.Get("revision"));
             }).ToArray();
             return new(queryText, page, pageSize, hits.TotalHits, results, SearchVersion);
+        }
+        finally { readers.Release(searcher); }
+    }
+
+    private HashSet<Guid> IdsMatching(Query query)
+    {
+        var result = new HashSet<Guid>();
+        var searcher = readers.Acquire();
+        try
+        {
+            if (searcher.IndexReader.MaxDoc == 0) return result;
+            foreach (var hit in searcher.Search(query, searcher.IndexReader.MaxDoc).ScoreDocs)
+                result.Add(Guid.Parse(searcher.Doc(hit.Doc).Get("id")));
+            return result;
         }
         finally { readers.Release(searcher); }
     }
@@ -227,11 +248,15 @@ public sealed class SearchIndex : IDisposable
         };
     }
 
+    // Searches read through a near-real-time reader opened from the writer, so changes are
+    // visible as soon as the reader refreshes. The commit only makes them durable; the index is
+    // derived and Reconcile repairs anything a crash loses, so commits are batched.
     private void Publish(int changes)
     {
         if (changes == 0) return;
-        writer.Commit();
         readers.MaybeRefreshBlocking();
+        uncommitted = true;
+        commitTimer.Change(CommitDelay, Timeout.InfiniteTimeSpan);
         Interlocked.Increment(ref searchVersion);
         State = "Ready";
     }
@@ -388,9 +413,31 @@ public sealed class SearchIndex : IDisposable
         return (start > 0 ? "…" : "") + compact.Substring(start, length) + (start + length < compact.Length ? "…" : "");
     }
 
+    private void CommitPending()
+    {
+        lock (gate)
+        {
+            if (disposed || !uncommitted) return;
+            try { writer.Commit(); uncommitted = false; }
+            catch { /* The next change or shutdown retries; Reconcile repairs a lost commit. */ }
+        }
+    }
+
     public void Dispose()
     {
-        lock (gate) { readers.Dispose(); writer.Dispose(); directory.Dispose(); analyzer.Dispose(); }
+        commitTimer.Dispose();
+        lock (gate)
+        {
+            if (disposed) return;
+            disposed = true;
+            // Close without writing: Rollback drops uncommitted changes (at most one commit delay's
+            // worth) and releases the write lock without touching disk, which keeps shutdown fast and
+            // free of I/O failures. Reconcile re-indexes those notes at the next start.
+            try { readers.Dispose(); } catch { }
+            try { writer.Rollback(); } catch { try { writer.Dispose(); } catch { } }
+            try { directory.Dispose(); } catch { }
+            analyzer.Dispose();
+        }
     }
 
     private sealed record SearchClause(string? Field, string Value, bool Phrase);

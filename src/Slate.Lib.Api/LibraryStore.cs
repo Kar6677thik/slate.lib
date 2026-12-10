@@ -13,6 +13,7 @@ public sealed partial class LibraryStore
     private readonly LinkIndex? links;
     private readonly AssetStore? assets;
     private readonly Dictionary<Guid, string> notes = [];
+    private readonly Dictionary<string, CachedNote> cache = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     private readonly Lock gate = new();
     private readonly string processVersion = Guid.NewGuid().ToString("N");
     private long mutationVersion;
@@ -42,7 +43,7 @@ public sealed partial class LibraryStore
             throw new InvalidDataException("Unsupported or invalid .slate/library.json.");
         LibraryId = identity.LibraryId;
         RecoverBulkOperations();
-        foreach (var path in Discover(paths)) Register(path, ReadFile(path));
+        foreach (var path in Discover(paths)) Load(path);
         ReconcileSearch();
         ReconcileLinks();
     }
@@ -85,9 +86,8 @@ public sealed partial class LibraryStore
                 if (Directory.Exists(full)) entries.Add(new(name, child, true, null, null));
                 else if (Path.GetExtension(name).Equals(".md", StringComparison.OrdinalIgnoreCase))
                 {
-                    var source = ReadFile(child);
-                    var parsed = Register(child, source);
-                    entries.Add(new(name, child, false, parsed.Id, parsed.Title));
+                    var cached = Load(child);
+                    entries.Add(new(name, child, false, cached.Id, cached.Title));
                 }
             }
             var ordered = entries.OrderByDescending(x => x.IsDirectory).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase).ToArray();
@@ -112,19 +112,41 @@ public sealed partial class LibraryStore
         lock (gate)
         {
             if (!Path.GetExtension(relative).Equals(".md", StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("Only Markdown notes can be read.");
-            var source = ReadFile(relative);
-            var parsed = Register(relative, source);
-            var id = parsed.Id!.Value;
-            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            foreach (var part in new[] { id.ToString("D"), relative, source })
-            {
-                var bytes = Utf8.GetBytes(part);
-                hash.AppendData(BitConverter.GetBytes(bytes.Length));
-                hash.AppendData(bytes);
-            }
-            return new(id, relative, parsed.Title, source, '"' + Convert.ToHexStringLower(hash.GetHashAndReset()) + '"');
+            var cached = Load(relative);
+            return new(cached.Id, relative, cached.Title, cached.Source, cached.Revision);
         }
     }
+
+    // Reads and parses a note only when the file on disk differs from what was last seen.
+    // Our own writes re-register the path (dropping its entry), and structural changes and Git
+    // imports rebuild the whole index, so a stale entry can only come from an outside edit that
+    // keeps both the length and the timestamp, which the next rebuild corrects.
+    private CachedNote Load(string relative)
+    {
+        var info = new FileInfo(paths.Resolve(relative));
+        if (info.Exists && cache.TryGetValue(relative, out var hit) && hit.Length == info.Length && hit.Modified == info.LastWriteTimeUtc)
+            return hit;
+        var source = ReadFile(relative);
+        var parsed = Register(relative, source);
+        var id = parsed.Id!.Value;
+        var entry = new CachedNote(info.Exists ? info.Length : -1, info.Exists ? info.LastWriteTimeUtc : default, id, parsed.Title, source, Revision(id, relative, source));
+        cache[relative] = entry;
+        return entry;
+    }
+
+    private static string Revision(Guid id, string relative, string source)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        foreach (var part in new[] { id.ToString("D"), relative, source })
+        {
+            var bytes = Utf8.GetBytes(part);
+            hash.AppendData(BitConverter.GetBytes(bytes.Length));
+            hash.AppendData(bytes);
+        }
+        return '"' + Convert.ToHexStringLower(hash.GetHashAndReset()) + '"';
+    }
+
+    private sealed record CachedNote(long Length, DateTime Modified, Guid Id, string Title, string Source, string Revision);
 
     public string ReadFile(string relative)
     {
@@ -145,6 +167,7 @@ public sealed partial class LibraryStore
         if (notes.TryGetValue(id, out var previous) && !string.Equals(previous, path, comparison) && File.Exists(paths.Resolve(previous)))
             throw new InvalidDataException($"Duplicate note ID: {previous} and {path}");
         notes[id] = path;
+        cache.Remove(path);
         IndexAssetReferences(path, source, parsed);
         return parsed;
     }

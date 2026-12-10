@@ -43,8 +43,6 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
-            - name: derived
-              mountPath: /derived
             - name: temporary
               mountPath: /tmp
             - name: git-ssh
@@ -80,8 +78,6 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: slate-data
-        - name: derived
-          emptyDir: {}
         - name: temporary
           emptyDir: {}
         - name: git-ssh

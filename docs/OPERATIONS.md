@@ -17,7 +17,9 @@ This runbook operates the Phase 3D single-user deployment. Commands assume the r
 | `state/git/` | Git recovery records | Canonical operational state; backed up |
 | `state/backup-status.json` | Last backup result | Operational status only |
 | `releases/` | Signed client packages and manifest | Re-creatable release mirror |
-| `/derived` | Lucene index | Disposable; rebuild after restore |
+| `derived/` | Lucene index, attachment thumbnails and text | Disposable and not backed up; kept on the volume so restarts reopen it. A missing or corrupt search index is rebuilt automatically. Missing attachment text must be extracted again, and a corrupt thumbnail must be deleted so it regenerates |
+
+`derived/` shares the volume with canonical data and is not trimmed automatically: it holds the search index plus one size-capped thumbnail and text extract per attachment, including attachments since deleted. Check it with `du -sh /srv/slate/data/derived` alongside free space on the volume. To reclaim it, stop the API, delete `derived/`, and start the API again: the search index rebuilds itself, and attachment text can be extracted again on request.
 
 Keep the restic password, repository credentials, client signing keys, and Git SSH key in separately recoverable password-manager or offline storage. Losing a signing key prevents seamless upgrades for that platform. Losing the restic password makes backups unreadable.
 
@@ -62,7 +64,7 @@ Install k3s, Docker or another OCI builder for image publication, Git, and Tails
 ```bash
 sudo install -d -o 1654 -g 1654 \
   /srv/slate/data/library /srv/slate/data/assets /srv/slate/data/auth \
-  /srv/slate/data/state/git /srv/slate/data/releases
+  /srv/slate/data/state/git /srv/slate/data/releases /srv/slate/data/derived
 ```
 
 Copy the existing library, including its `.git` directory and `.slate/library.json`, into `library/`. Do not point two Slate processes at the same data root.
