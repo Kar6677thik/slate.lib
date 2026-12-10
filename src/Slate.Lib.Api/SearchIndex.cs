@@ -26,6 +26,9 @@ public sealed class SearchIndex : IDisposable
     private long searchVersion;
     private readonly Dictionary<Guid, LibraryNote> sources = [];
     private HashSet<Guid> withBacklinks = [];
+    private readonly Timer commitTimer;
+    private bool uncommitted, disposed;
+    private static readonly TimeSpan CommitDelay = TimeSpan.FromSeconds(5);
     public string State { get; private set; } = "Initializing";
     public long SearchVersion => Interlocked.Read(ref searchVersion);
     public string IndexPath => indexPath;
@@ -33,6 +36,7 @@ public sealed class SearchIndex : IDisposable
     public SearchIndex(string indexPath)
     {
         this.indexPath = Path.GetFullPath(indexPath);
+        commitTimer = new Timer(_ => CommitPending());
         OpenRecovering();
     }
 
@@ -125,7 +129,7 @@ public sealed class SearchIndex : IDisposable
             sources.Clear();
             var count = 0;
             foreach (var note in notes) { sources[note.Id] = note; writer.AddDocument(BuildDocument(note)); count++; }
-            writer.Commit();
+            writer.Commit(); uncommitted = false;
             readers.MaybeRefreshBlocking();
             Interlocked.Increment(ref searchVersion);
             State = "Ready";
@@ -227,11 +231,15 @@ public sealed class SearchIndex : IDisposable
         };
     }
 
+    // Searches read through a near-real-time reader opened from the writer, so changes are
+    // visible as soon as the reader refreshes. The commit only makes them durable; the index is
+    // derived and Reconcile repairs anything a crash loses, so commits are batched.
     private void Publish(int changes)
     {
         if (changes == 0) return;
-        writer.Commit();
         readers.MaybeRefreshBlocking();
+        uncommitted = true;
+        commitTimer.Change(CommitDelay, Timeout.InfiniteTimeSpan);
         Interlocked.Increment(ref searchVersion);
         State = "Ready";
     }
@@ -388,9 +396,26 @@ public sealed class SearchIndex : IDisposable
         return (start > 0 ? "…" : "") + compact.Substring(start, length) + (start + length < compact.Length ? "…" : "");
     }
 
+    private void CommitPending()
+    {
+        lock (gate)
+        {
+            if (disposed || !uncommitted) return;
+            try { writer.Commit(); uncommitted = false; }
+            catch { /* The next change or shutdown retries; Reconcile repairs a lost commit. */ }
+        }
+    }
+
     public void Dispose()
     {
-        lock (gate) { readers.Dispose(); writer.Dispose(); directory.Dispose(); analyzer.Dispose(); }
+        commitTimer.Dispose();
+        lock (gate)
+        {
+            if (disposed) return;
+            try { if (uncommitted) writer.Commit(); } catch { }
+            disposed = true;
+            readers.Dispose(); writer.Dispose(); directory.Dispose(); analyzer.Dispose();
+        }
     }
 
     private sealed record SearchClause(string? Field, string Value, bool Phrase);

@@ -46,6 +46,14 @@ if (command == "--initialize-library")
     return;
 }
 var derivedRoot = Path.GetFullPath(builder.Configuration["Data:DerivedPath"] ?? "../../.local/derived", builder.Environment.ContentRootPath);
+try { Directory.CreateDirectory(derivedRoot); }
+catch (Exception exception) when (exception is UnauthorizedAccessException or IOException)
+{
+    // Derived data is disposable, so an unwritable location costs a rebuild per restart, not an outage.
+    var fallback = Path.Combine(Path.GetTempPath(), "slate-derived");
+    Console.Error.WriteLine($"Data:DerivedPath {derivedRoot} is not writable ({exception.Message}); using {fallback} for derived data.");
+    derivedRoot = fallback;
+}
 var assetRoot = Path.GetFullPath(builder.Configuration["Data:AssetsPath"] ?? "../../.local/assets", builder.Environment.ContentRootPath);
 var assetRelative = Path.GetRelativePath(paths.Root, assetRoot);
 if (!assetRelative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) && assetRelative != ".." && !Path.IsPathRooted(assetRelative))

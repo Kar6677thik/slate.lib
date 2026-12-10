@@ -37,6 +37,7 @@ export function AssetView({
     queryKey: ["asset-meta", id],
     queryFn: () => api.metadata(id),
     enabled: visible,
+    staleTime: 5 * 60_000,
   });
   const canImage =
     image &&
@@ -46,7 +47,10 @@ export function AssetView({
     queryKey: ["asset", id],
     queryFn: ({ signal }) => api.asset(id, signal),
     enabled: visible && !!canImage,
-    gcTime: 60000,
+    // An asset's bytes never change under its id, so a fetched image is never stale; keep it
+    // around a while so moving between notes doesn't download the same images again.
+    staleTime: Infinity,
+    gcTime: 10 * 60_000,
   });
   useEffect(() => {
     if (!blob.data) return;

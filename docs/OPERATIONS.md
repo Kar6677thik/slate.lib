@@ -17,7 +17,7 @@ This runbook operates the Phase 3D single-user deployment. Commands assume the r
 | `state/git/` | Git recovery records | Canonical operational state; backed up |
 | `state/backup-status.json` | Last backup result | Operational status only |
 | `releases/` | Signed client packages and manifest | Re-creatable release mirror |
-| `/derived` | Lucene index | Disposable; rebuild after restore |
+| `derived/` | Lucene index, attachment thumbnails and text | Disposable and not backed up; kept on the volume so restarts reopen it, rebuilt automatically when missing or corrupt |
 
 Keep the restic password, repository credentials, client signing keys, and Git SSH key in separately recoverable password-manager or offline storage. Losing a signing key prevents seamless upgrades for that platform. Losing the restic password makes backups unreadable.
 

@@ -31,6 +31,8 @@ public sealed partial class GitSyncService
     private DateTimeOffset? firstPending;
     private DateTimeOffset? lastPending;
     private string? lastAcceptedRemoteHead;
+    private DateTimeOffset lastFullStage = DateTimeOffset.MinValue;
+    private static readonly TimeSpan FullStageInterval = TimeSpan.FromMinutes(10);
     private GitSyncState status;
 
     public GitSyncService(LibraryPaths paths, IOptions<GitOptions> options, ILogger<GitSyncService> logger)
@@ -60,6 +62,21 @@ public sealed partial class GitSyncService
         }
     }
 
+    private bool HasPending { get { lock (stateGate) return firstPending is not null; } }
+
+    // Staging walks every tracked file with several git processes while holding the library's
+    // writer lock, so the periodic sync only stages when Slate recorded a change. Edits made
+    // outside Slate (straight onto the volume) are still picked up by a full pass every few minutes.
+    private bool StagingDue()
+    {
+        var now = DateTimeOffset.UtcNow;
+        lock (stateGate)
+        {
+            if (now - lastFullStage >= FullStageInterval) { lastFullStage = now; return true; }
+            return firstPending is not null;
+        }
+    }
+
     public bool CommitIsDue(DateTimeOffset now)
     {
         lock (stateGate)
@@ -76,14 +93,18 @@ public sealed partial class GitSyncService
         finally { gate.Release(); }
     }
 
-    public async Task<GitSynchronization> SynchronizeAsync(LibraryStore library, CancellationToken cancellationToken = default)
+    public Task<GitSynchronization> SynchronizeAsync(LibraryStore library, CancellationToken cancellationToken = default) =>
+        SynchronizeAsync(library, periodic: false, cancellationToken);
+
+    internal async Task<GitSynchronization> SynchronizeAsync(LibraryStore library, bool periodic, CancellationToken cancellationToken)
     {
         if (!IsRepository) return new(false, [], Status);
         await gate.WaitAsync(cancellationToken);
         try
         {
             SetStatus(new("Syncing", true, "Checking Git history and remote state."));
-            library.WithWriterLock(() => CommitPendingCoreAsync(cancellationToken).GetAwaiter().GetResult());
+            var stage = !periodic || StagingDue();
+            if (stage) library.WithWriterLock(() => CommitPendingCoreAsync(cancellationToken).GetAwaiter().GetResult());
             if (!await HasRemoteAsync(cancellationToken))
             {
                 var local = await HeadAsync("HEAD", cancellationToken);
@@ -129,10 +150,11 @@ public sealed partial class GitSyncService
                 SetStatus(rewritten); return new(false, [], rewritten);
             }
 
-            await ValidateCandidateAsync(remote, cancellationToken);
+            // A head we already accepted was validated when we imported or pushed it.
+            if (remote != lastAcceptedRemoteHead) await ValidateCandidateAsync(remote, cancellationToken);
             var decision = library.WithWriterLock(() =>
             {
-                var value = SynchronizeUnderWriterLockAsync(remoteRef, remote, cancellationToken).GetAwaiter().GetResult();
+                var value = SynchronizeUnderWriterLockAsync(remoteRef, remote, stage, cancellationToken).GetAwaiter().GetResult();
                 if (value.Imported) library.RefreshAfterGitImport(value.ChangedPaths);
                 return value;
             });
@@ -175,9 +197,9 @@ public sealed partial class GitSyncService
         finally { gate.Release(); }
     }
 
-    private async Task<SyncDecision> SynchronizeUnderWriterLockAsync(string remoteRef, string remote, CancellationToken cancellationToken)
+    private async Task<SyncDecision> SynchronizeUnderWriterLockAsync(string remoteRef, string remote, bool stage, CancellationToken cancellationToken)
     {
-        await CommitPendingCoreAsync(cancellationToken);
+        if (stage || HasPending) await CommitPendingCoreAsync(cancellationToken);
         var local = await HeadAsync("HEAD", cancellationToken) ?? throw new InvalidOperationException("The Library repository has no local commit.");
         if (local == remote) return new("Equal", false, false, [], local);
         if (await IsAncestorAsync(remote, local, cancellationToken)) return new("Ahead", false, false, [], local);
@@ -551,12 +573,12 @@ public sealed class GitBackgroundService(GitSyncService git, LibraryStore librar
             {
                 if (git.CommitIsDue(DateTimeOffset.UtcNow) && await git.FlushAsync(library, stoppingToken))
                 {
-                    await git.SynchronizeAsync(library, stoppingToken);
+                    await git.SynchronizeAsync(library, periodic: true, stoppingToken);
                     nextSync = DateTimeOffset.UtcNow + interval;
                 }
                 if (DateTimeOffset.UtcNow >= nextSync)
                 {
-                    await git.SynchronizeAsync(library, stoppingToken);
+                    await git.SynchronizeAsync(library, periodic: true, stoppingToken);
                     nextSync = DateTimeOffset.UtcNow + interval;
                 }
             }
