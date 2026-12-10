@@ -52,6 +52,8 @@ public sealed partial class LibraryStore
             var inboxPath = paths.Resolve(inbox, true);
             if (!Directory.Exists(inboxPath))
             {
+                // Never beside an Inbox that differs only in case: the library treats those as one folder name.
+                EnsureAvailable(inboxPath);
                 Directory.CreateDirectory(inboxPath);
                 WriteNew(Path.Combine(inboxPath, ".gitkeep"), "");
             }
@@ -159,7 +161,7 @@ public sealed partial class LibraryStore
             paths.ValidateName(name);
             var targetRelative = Join(parent, name);
             var destination = paths.Resolve(targetRelative);
-            if (isDirectory) FolderGone(request.Path);
+            if (isDirectory) { EnsureMovable(source, destination); FolderGone(request.Path); }
             MovePhysical(source, destination, isDirectory);
             if (!isDirectory)
             {
@@ -188,7 +190,7 @@ public sealed partial class LibraryStore
             if (isDirectory && IsSameOrDescendant(targetRelative, request.SourcePath))
                 throw new ArgumentException("A folder cannot be moved into itself or a descendant.");
             var destination = paths.Resolve(targetRelative);
-            if (isDirectory) FolderGone(request.SourcePath);
+            if (isDirectory) { EnsureMovable(source, destination); FolderGone(request.SourcePath); }
             MovePhysical(source, destination, isDirectory);
             if (isDirectory) RewriteMovedFolderAssets(request.SourcePath, targetRelative);
             else
@@ -350,10 +352,18 @@ public sealed partial class LibraryStore
         }, RegexOptions.CultureInvariant);
     }
 
+    private static bool CaseOnlyChange(string source, string destination) =>
+        string.Equals(source, destination, PathComparison) && !string.Equals(source, destination, StringComparison.Ordinal);
+
+    /// <summary>The checks <see cref="MovePhysical"/> makes, run early, so a move that will be refused changes nothing (not even share links).</summary>
+    private static void EnsureMovable(string source, string destination)
+    {
+        if (!CaseOnlyChange(source, destination)) EnsureAvailable(destination);
+    }
+
     private static void MovePhysical(string source, string destination, bool directory)
     {
-        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        if (string.Equals(source, destination, comparison) && !string.Equals(source, destination, StringComparison.Ordinal))
+        if (CaseOnlyChange(source, destination))
         {
             var temp = Path.Combine(Path.GetDirectoryName(source)!, ".slate-tmp-" + Guid.NewGuid().ToString("N"));
             if (directory) { Directory.Move(source, temp); Directory.Move(temp, destination); }

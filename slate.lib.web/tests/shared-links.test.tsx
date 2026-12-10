@@ -26,7 +26,7 @@ it("matches a Markdown link with non-ASCII characters however the renderer encod
   render(
     <MarkdownBody
       source={"[Read](Café.md) and [Broken](100%.md)"}
-      shared={{ base: "/s/token", href, notes: [{ raw: "[Read](Café.md)", target: "Café.md", heading: null, noteId: "b" }] }}
+      shared={{ base: "/s/token", href, notes: [{ raw: "[Read](Café.md)", target: "Café.md", heading: null, noteId: "b", kind: "markdown" }] }}
     />,
   );
   expect(screen.getByRole("link", { name: "Read" })).toHaveAttribute("href", "/s/token/n/b");
@@ -49,4 +49,19 @@ it("keeps wiki targets as written, so [[A B]] and [[A%20B]] stay different notes
   );
   expect(screen.getByRole("link", { name: "space" })).toHaveAttribute("href", "/s/token/n/c");
   expect(screen.getByRole("link", { name: "literal" })).toHaveAttribute("href", "/s/token/n/d");
+});
+
+it("never lets a wiki link borrow a Markdown link's note, even with the same destination", () => {
+  render(
+    <MarkdownBody
+      source={"[[Other/A.md|outside]] and [inside](Other/A.md)"}
+      shared={{
+        base: "/s/token",
+        href,
+        notes: [{ raw: "[inside](Other/A.md)", target: "Other/A.md", heading: null, noteId: "e", kind: "markdown" }],
+      }}
+    />,
+  );
+  expect(screen.queryByRole("link", { name: "outside" })).toBeNull();
+  expect(screen.getByRole("link", { name: "inside" })).toHaveAttribute("href", "/s/token/n/e");
 });

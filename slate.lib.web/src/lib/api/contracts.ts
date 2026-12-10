@@ -363,7 +363,7 @@ export interface SharedNoteView {
   links?: SharedNoteLink[] | null;
   folder?: { title: string } | null;
 }
-export interface SharedNoteLink { raw: string; target: string; heading?: string | null; noteId: string }
+export interface SharedNoteLink { raw: string; target: string; heading?: string | null; noteId: string; kind?: string }
 /** A folder link's page: its notes' titles, with the subfolder each sits in ("" at the top). */
 export interface SharedFolderView {
   kind: "folder";

@@ -12,7 +12,7 @@ public sealed record SharedNoteView(string Title, string Markdown, DateTimeOffse
     IReadOnlyList<SharedNoteLink>? Links = null, SharedFolderRef? Folder = null);
 
 /// <summary>A link in a shared note's body (as the reader's Markdown sees it) to another note the same folder link opens.</summary>
-public sealed record SharedNoteLink(string Raw, string Target, string? Heading, Guid NoteId);
+public sealed record SharedNoteLink(string Raw, string Target, string? Heading, Guid NoteId, string Kind = "wiki");
 
 public sealed record SharedFolderRef(string Title);
 
@@ -129,7 +129,7 @@ public static class NoteShareEndpoints
             {
                 foreach (var link in library.Links(note.Id).Outgoing)
                     if (link is { TargetId: { } target, TargetPath: { } path } && InFolder(share, path))
-                        links.Add(new(link.Raw, link.Target, link.Heading, target));
+                        links.Add(new(link.Raw, link.Target, link.Heading, target, link.Kind));
             }
             catch (InvalidOperationException) { } // No link index: links read as plain text.
             return Results.Ok(new SharedNoteView(note.Title, PublicBody(note), share.ExpiresAt, Links: links, Folder: new(FolderTitle(share.Folder!))));
@@ -149,11 +149,15 @@ public static class NoteShareEndpoints
         return Read(library, noteId) is { } note && InFolder(share, note.Path) ? (share, note) : null;
     }
 
-    internal static bool InFolder(NoteShare share, string notePath)
+    /// <summary>
+    /// Whether a note sits in the shared folder. Paths compare the way the disk does (exactly, on Linux), so a folder that
+    /// differs only in case, such as <c>inbox</c> beside a shared <c>Inbox</c>, is a different folder and stays private.
+    /// </summary>
+    public static bool InFolder(NoteShare share, string notePath)
     {
         if (share.Folder is not { } folder) return false;
         var prefix = folder + "/";
-        return notePath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+        return notePath.StartsWith(prefix, LibraryStore.PathComparison)
             && (share.IncludeSubfolders || notePath.IndexOf('/', prefix.Length) < 0);
     }
 

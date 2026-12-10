@@ -318,6 +318,13 @@ public sealed class NoteShareApiTests
         var (_, other) = shares.CreateForFolder("Other", new("Other", false, null, null));
         var (_, drafts) = shares.CreateForFolder("Drafts", new("Drafts", false, null, null));
 
+        // A rename or move the library refuses changes nothing, links included.
+        Assert.Throws<LibraryConflictException>(() => library.Rename(new("Science", "Other")));
+        Directory.CreateDirectory(Path.Combine(fixture.Root, "Other", "Drafts"));
+        Assert.Throws<LibraryConflictException>(() => library.Move(new("Drafts", "Other")));
+        Directory.Delete(Path.Combine(fixture.Root, "Other", "Drafts"));
+        Assert.Equal(4, shares.ListAll().Count);
+
         // If the links can't be closed, the folder stays where it is.
         Action<string?> broken = _ => throw new IOException("The share file can't be written.");
         library.FoldersChanged += broken;
@@ -348,5 +355,20 @@ public sealed class NoteShareApiTests
         library.CreateFolder(new("", "Drafts"));
         Assert.Equal(404, (await OnShareListener(factory, "/v1/shared/" + drafts)).Response.StatusCode);
         Assert.DoesNotContain(shares.ListAll(), share => share.Folder is not null);
+    }
+
+    [Fact]
+    public void AFolderThatDiffersOnlyInCaseIsADifferentFolderWhereTheDiskSaysSo()
+    {
+        using var fixture = new TestLibrary();
+        var share = new NoteShare(Guid.NewGuid(), null, null, DateTimeOffset.UtcNow, null, 0, null, "Inbox");
+        Assert.True(NoteShareEndpoints.InFolder(share, "Inbox/Note.md"));
+        Assert.Equal(OperatingSystem.IsWindows(), NoteShareEndpoints.InFolder(share, "inbox/Note.md"));
+
+        // A capture never makes an inbox beside an Inbox that differs only in case.
+        Directory.CreateDirectory(Path.Combine(fixture.Root, "Inbox"));
+        var library = new LibraryStore(new LibraryPaths(fixture.Root));
+        if (OperatingSystem.IsWindows()) library.Capture(new(Guid.NewGuid(), "A thought")); // Same folder here.
+        else Assert.Throws<LibraryConflictException>(() => library.Capture(new(Guid.NewGuid(), "A thought")));
     }
 }

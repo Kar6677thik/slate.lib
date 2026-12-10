@@ -50,20 +50,23 @@ function decoded(value: string) {
 /**
  * The note a link points at, matching the way the reader names it: by raw text, then the whole destination
  * (target#heading), and only then the bare target, so [[Target]] never borrows an earlier [[Target#One]]'s heading.
- * Wiki targets are compared as written ([[A B]] and [[A%20B]] are different notes); only Markdown hrefs, which the
- * renderer encodes, are decoded first.
+ * Wiki links match only wiki entries, compared as written ([[A B]] and [[A%20B]] are different notes); Markdown links
+ * match only Markdown entries, decoded first because the renderer encodes their hrefs.
  */
-function matchLink<T extends { raw: string; target: string; heading?: string | null }>(
+function matchLink<T extends { raw: string; target: string; heading?: string | null; kind?: string }>(
   links: T[] | null | undefined,
   target: string | null | undefined,
   encoded: boolean,
 ) {
   if (!links || target == null) return undefined;
+  // A wiki link and a Markdown link with the same text can resolve to different notes: only compare like with like.
+  const kind = encoded ? "markdown" : "wiki";
+  const candidates = links.filter((l) => (l.kind ?? "wiki") === kind);
   const same = encoded ? (value: string) => decoded(value) === decoded(target) : (value: string) => value === target;
   return (
-    links.find((l) => l.raw === target || l.raw === `[[${target}]]`) ??
-    links.find((l) => same(l.target + (l.heading ? "#" + l.heading : ""))) ??
-    links.find((l) => same(l.target))
+    candidates.find((l) => l.raw === target || l.raw === `[[${target}]]`) ??
+    candidates.find((l) => same(l.target + (l.heading ? "#" + l.heading : ""))) ??
+    candidates.find((l) => same(l.target))
   );
 }
 const outward = /^(?:https?:|mailto:|#)/i;

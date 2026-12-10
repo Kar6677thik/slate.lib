@@ -186,9 +186,12 @@ public sealed partial class LibraryStore
         lock (gate) return Directory.Exists(paths.Resolve(relative));
     }
 
+    /// <summary>How library paths compare on this disk: without regard to case on Windows, exactly elsewhere.</summary>
+    public static StringComparison PathComparison => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
     /// <summary>
     /// The notes directly in a folder, or anywhere under it with <paramref name="includeSubfolders"/>, ordered by path.
-    /// Folder paths match without regard to case.
+    /// Folder paths compare the way the disk does, so a folder that differs only in case is a different folder.
     /// </summary>
     public IReadOnlyList<LibraryEntry> NotesIn(string folder, bool includeSubfolders)
     {
@@ -198,7 +201,7 @@ public sealed partial class LibraryStore
             var found = new List<LibraryEntry>();
             foreach (var (id, relative) in notes)
             {
-                if (!relative.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!relative.StartsWith(prefix, PathComparison)) continue;
                 if (!includeSubfolders && relative.IndexOf('/', prefix.Length) >= 0) continue;
                 found.Add(new(Path.GetFileName(relative), relative, false, id, Load(relative).Title));
             }
