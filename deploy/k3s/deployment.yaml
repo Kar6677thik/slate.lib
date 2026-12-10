@@ -40,6 +40,13 @@ spec:
               value: /tmp/home
             - name: GIT_SSH_COMMAND
               value: ssh -i /secrets/git/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=/secrets/git/known_hosts
+            # The library database (docs/STORAGE.md). Optional: without the secret the API runs on files alone.
+            - name: Database__ConnectionString
+              valueFrom:
+                secretKeyRef:
+                  name: slate-postgres
+                  key: connection-string
+                  optional: true
           volumeMounts:
             - name: data
               mountPath: /data

@@ -10,8 +10,13 @@ metadata:
   name: slate-backup
   namespace: slate
 rules:
+  # Read the API Deployment, and change only its replica count (the scale subresource), never its pod template.
   - apiGroups: [apps]
-    resources: [deployments, deployments/scale]
+    resources: [deployments]
+    resourceNames: [slate]
+    verbs: [get]
+  - apiGroups: [apps]
+    resources: [deployments/scale]
     resourceNames: [slate]
     verbs: [get, patch, update]
   - apiGroups: [""]

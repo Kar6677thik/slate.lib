@@ -169,7 +169,15 @@ When the Windows certificate approaches expiry, obtain a replacement for the sam
 
 ## Backup and restore
 
-The daily CronJob scales Slate to zero, waits for the pod to release the data root, runs encrypted restic backup and retention (`7 daily`, `4 weekly`, `6 monthly`), verifies the repository, records status, and restores the prior replica count even on failure.
+The daily CronJob scales Slate to zero, waits for the pod to release the data root, and backs up the files (tag `slate-files`). It then dumps the library database (tag `slate-db`, file `/slate.dump`), restores the prior replica count, and runs retention (`7 daily`, `4 weekly`, `6 monthly`), prune and `restic check`. It records status and restores the replica count even on failure. Every snapshot uses `--host slate`, because the repository is shared with other services. The monthly `slate-restore-drill` CronJob restores the newest backups into scratch space and fails if they're stale, missing or unreadable. See docs/STORAGE.md for the database side and its manual restore.
+
+Run the drill on demand:
+
+```bash
+job="slate-restore-drill-$(date +%s)"
+kubectl -n slate create job --from=cronjob/slate-restore-drill "$job"
+kubectl -n slate logs -f "job/$job" -c drill
+```
 
 Run and inspect an immediate backup:
 
@@ -184,7 +192,7 @@ Restore only into an empty disposable target first. The script refuses a non-emp
 
 ```bash
 kubectl -n slate scale deployment/slate --replicas=0
-kubectl -n slate wait --for=delete pod -l app.kubernetes.io/name=slate --timeout=180s
+kubectl -n slate wait --for=delete pod -l app.kubernetes.io/name=slate,app.kubernetes.io/component=api --timeout=180s
 sudo mv /srv/slate/data /srv/slate/data.failed-$(date +%s)
 sudo install -d -o 1654 -g 1654 /srv/slate/data
 export RESTIC_REPOSITORY='s3:...'
@@ -208,6 +216,7 @@ The repository also contains `scripts/Test-DisasterRecovery.ps1`, which makes a 
 | Git deploy key and known hosts | `slate-git-ssh` Kubernetes Secret | Rotate key; sync unavailable until replaced |
 | GHCR read token | `slate-registry` Kubernetes Secret | Rotate; existing pod runs but cannot pull new images |
 | Restic repository/password/object credentials | `slate-backup` Secret plus separate recovery copy | Exposure reveals backup access; loss can make recovery impossible |
+| Library database password | `slate-postgres` Secret (`password`, `connection-string`) | Rotate with `ALTER ROLE`, update both Secret keys, then `kubectl -n slate rollout restart deployment/slate` and `rollout status`: the API reads the variable only at startup. The API checks the database only at startup, so a running API can keep reporting `Ready` while the password is wrong; check `/v1/database` after the restart |
 | Windows PFX/password | GitHub Actions secrets plus offline recovery copy | Loss breaks trusted Windows update continuity |
 | Android keystore/alias/passwords | GitHub Actions secrets plus offline recovery copy | Loss prevents upgrades under the same Android package identity |
 | Tailscale OAuth client | GitHub Actions secrets, tag restricted | Rotate and audit tailnet ACLs |

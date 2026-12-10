@@ -65,14 +65,14 @@ Each test creates a database named `slate_test_<random>` and drops it afterwards
 
 ## Backups and restores
 
-> **Planned.** This section describes the next phase 1 change. This PR doesn't include the database backup job, the restore drill or the Postgres manifests. Today, `deploy/backup/backup.sh` backs up only the files under `/data`.
+The manifests are in `deploy/k3s`: `postgres.yaml` for the database, and `backup-cronjob.yaml` for the nightly backup and the monthly drill. The scripts are in `deploy/backup`. CI's `validate-backup` job builds the backup image and runs a real backup and restore drill against two throwaway Postgres servers. They start running once the host deploy script applies them.
 
-Backups will go to the same restic repository as the other services, so there's one place to look.
+Backups go to the same restic repository as the other services, so there's one place to look. Every Slate snapshot is written with `--host slate`, so Slate's retention and restores never touch another service's snapshots.
 
-- **Nightly.** A CronJob runs `pg_dump --format=custom` and pipes the output into `restic backup --stdin --stdin-filename slate.dump --tag slate-db`. The same job backs up `/data` (assets, auth and state) with the tag `slate-files`. Retention: 7 daily, 4 weekly and 6 monthly snapshots, followed by `restic check`.
-- **Monthly restore drill.** A second CronJob restores the latest dump into a scratch database. It checks that `schema_migrations` is at the expected version and that item counts are non-zero, then drops the scratch database. A failed drill fails the job, and that failure shows up in cluster monitoring.
+- **Nightly (02:17).** The job scales the API to 0 and backs up `/data` (library, assets, auth and state) with the tag `slate-files`. Then `pg_dump --format=custom` streams into restic as `/slate.dump` with the tag `slate-db`. restic uses `--stdin-from-command`, so a failed dump leaves no snapshot behind. Both snapshots of a night share a `run-<timestamp>` tag. If either half fails, the job forgets the half that succeeded, so only complete pairs remain. The API comes back up before the slow work: retention (7 daily, 4 weekly and 6 monthly snapshots for each tag), `restic prune` and `restic check`.
+- **Monthly restore drill (03:41 on the 3rd).** The drill pod runs its own scratch Postgres as a sidecar. It picks the newest complete pair (the same `run-` tag on a `slate-files` and a `slate-db` snapshot) and checks that it's under 48 hours old. It restores `library.json` and `devices.json` from the file backup. It restores the database dump into the scratch server, then checks that `schema_migrations` has rows and that `items` has at least `DRILL_MIN_ITEMS` rows. That threshold is 0 until the cutover. Any failed check fails the Job. Production data is never touched.
 - **Manual restore.**
-  1. Scale the API to 0.
+  1. Scale the API to 0. To bring back the files and database from the same night, run `restic snapshots --host slate`, pick one `run-` tag, and use its two snapshot ids in place of `latest`: here, and in `scripts/restore-slate.sh`.
   2. Restore the latest dump into the library database. With `pipefail`, a failed `restic dump` fails the whole pipeline. `--single-transaction --exit-on-error` makes a failed restore roll back instead of leaving half the database restored:
 
      ```bash
@@ -101,4 +101,4 @@ Backups will go to the same restic repository as the other services, so there's 
   4. Scale the API back up.
   5. Check that `/v1/database` reports `Ready`.
 
-The k3s manifests for Postgres, the backup job and the drill will live in `deploy/k3s`. Secrets will come from the namespace's `offsite-backup` secret and are never stored in this repository.
+Restic credentials come from the `slate-backup` secret, filled with the shared repository's values. The database password comes from `slate-postgres`. Neither is stored in this repository; see `deploy/k3s/secrets.example.yaml`.

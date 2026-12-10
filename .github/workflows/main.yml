@@ -98,7 +98,8 @@ jobs:
         run: pnpm --dir slate.lib.web check
 
   web-e2e:
-    runs-on: ubuntu-latest
+    # Pinned: Playwright's --with-deps installs font packages that Ubuntu 26.04 (now ubuntu-latest) no longer ships.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -132,7 +133,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: pgvector/pgvector:pg17
+        image: pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
         env:
           POSTGRES_USER: slate
           # A throwaway credential for this job's private service container, not a secret.
@@ -157,6 +158,44 @@ jobs:
       - name: Test the library database
         run: dotnet test tests/Slate.Lib.Tests/Slate.Lib.Tests.csproj --filter "FullyQualifiedName~DatabaseTests"
 
+  # Builds the backup image and runs a real backup and restore drill against two throwaway Postgres servers.
+  validate-backup:
+    runs-on: ubuntu-latest
+    services:
+      source:
+        image: pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
+        env:
+          POSTGRES_USER: slate
+          # Throwaway credentials for this job's private service containers, not secrets.
+          POSTGRES_PASSWORD: slate-ci
+          POSTGRES_DB: slate
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U slate"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      scratch:
+        image: pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint the backup scripts
+        run: shellcheck --exclude=SC3040 deploy/backup/*.sh scripts/restore-slate.sh
+      - name: Build the backup image
+        run: docker build -t slate-backup:ci -f deploy/backup/Dockerfile .
+      - name: Back up and restore for real
+        run: bash deploy/backup/test-backup.sh slate-backup:ci
+
   validate-mcp-container:
     runs-on: ubuntu-latest
     steps:
@@ -171,7 +210,7 @@ jobs:
 
   publish-and-deploy:
     if: github.event_name == 'push' && needs.plan-deploy.outputs.application == 'true'
-    needs: [plan-deploy, validate, validate-postgres, web-e2e, validate-mcp-container]
+    needs: [plan-deploy, validate, validate-postgres, validate-backup, web-e2e, validate-mcp-container]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -227,11 +266,15 @@ jobs:
         shell: bash
         run: |
           sed -i "s|ghcr.io/owner/slate.lib:replace-me|$IMAGE|" deploy/k3s/deployment.yaml
+          sed -i "s|ghcr.io/owner/slate.lib-backup:replace-me|$BACKUP_IMAGE|" deploy/k3s/backup-cronjob.yaml
           tar -czf "$RUNNER_TEMP/slate-k3s.tgz" \
             deploy/k3s/namespace.yaml \
             deploy/k3s/storage.yaml \
             deploy/k3s/config.yaml \
-            deploy/k3s/deployment.yaml
+            deploy/k3s/deployment.yaml \
+            deploy/k3s/postgres.yaml \
+            deploy/k3s/backup-rbac.yaml \
+            deploy/k3s/backup-cronjob.yaml
       - name: Render web deployment bundle with exact image
         shell: bash
         run: |
