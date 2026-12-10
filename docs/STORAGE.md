@@ -82,8 +82,13 @@ Backups will go to the same restic repository as the other services, so there's 
        && echo "restore ok"
      ```
 
+     `$DATABASE_URL` must connect as the API's own role, with the same user as `Database__ConnectionString`. With `--no-owner`, restored objects belong to whichever role runs the restore. Restoring as a superuser would leave tables the API can't read.
+
      Go on only if it prints `restore ok`. Otherwise leave the API at 0 and investigate.
-  3. Scale the API back up.
-  4. Check that `/v1/database` reports `Ready`.
+  3. Using the API's connection string, check that the API's role can read the result. Both of these should succeed:
+     - `psql "$DATABASE_URL" -c "select max(version) from schema_migrations"`
+     - `psql "$DATABASE_URL" -c "select count(*) from items"`
+  4. Scale the API back up.
+  5. Check that `/v1/database` reports `Ready`.
 
 The k3s manifests for Postgres, the backup job and the drill will live in `deploy/k3s`. Secrets will come from the namespace's `offsite-backup` secret and are never stored in this repository.
