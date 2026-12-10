@@ -40,7 +40,11 @@ public sealed class SlateDatabase : IAsyncDisposable
 
 /// <summary>The database was migrated by a newer Slate build than this one.</summary>
 public sealed class DatabaseSchemaTooNewException(int found, int supported)
-    : InvalidOperationException($"The database schema (version {found}) is newer than this Slate build (version {supported}).");
+    : InvalidOperationException($"The database schema (version {found}) is newer than this Slate build (version {supported}).")
+{
+    /// <summary>The schema version recorded in the database.</summary>
+    public int Found { get; } = found;
+}
 
 /// <summary>Applies the embedded SQL migrations in order, once each, under a database-wide lock.</summary>
 public static class DatabaseMigrator
@@ -141,7 +145,7 @@ public sealed class DatabaseStartupService(SlateDatabase database, ILogger<Datab
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
             catch (DatabaseSchemaTooNewException exception)
             {
-                database.SetStatus(new("Incompatible", 0, DatabaseMigrator.LatestVersion, null, exception.Message));
+                database.SetStatus(new("Incompatible", exception.Found, DatabaseMigrator.LatestVersion, null, exception.Message));
                 logger.LogError("Library database is incompatible: {Reason}", exception.Message);
                 return;
             }

@@ -96,7 +96,15 @@ public sealed class DatabaseTests
         await using var db = await TestDatabase.CreateAsync();
         await DatabaseMigrator.MigrateAsync(db.Source);
         await db.ExecuteAsync($"insert into schema_migrations (version, name) values ({DatabaseMigrator.LatestVersion + 1}, 'future')");
-        await Assert.ThrowsAsync<DatabaseSchemaTooNewException>(() => DatabaseMigrator.MigrateAsync(db.Source));
+        var refused = await Assert.ThrowsAsync<DatabaseSchemaTooNewException>(() => DatabaseMigrator.MigrateAsync(db.Source));
+        Assert.Equal(DatabaseMigrator.LatestVersion + 1, refused.Found);
+
+        await using var database = new SlateDatabase(db.ConnectionString);
+        var service = new DatabaseStartupService(database, NullLogger<DatabaseStartupService>.Instance);
+        await service.StartAsync(CancellationToken.None);
+        await (service.ExecuteTask ?? Task.CompletedTask);
+        Assert.Equal("Incompatible", database.Status.State);
+        Assert.Equal(DatabaseMigrator.LatestVersion + 1, database.Status.SchemaVersion);
     }
 
     [Fact]

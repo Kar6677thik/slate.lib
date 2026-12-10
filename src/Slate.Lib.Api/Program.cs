@@ -130,7 +130,8 @@ builder.Services.AddSingleton(Microsoft.Extensions.Options.Options.Create(update
 builder.Services.AddSingleton<UpdateCatalog>();
 builder.Services.AddHostedService<GitBackgroundService>();
 // The Postgres library database. Optional until the storage cutover (docs/STORAGE.md).
-builder.Services.AddSingleton(new Slate.Lib.Api.Database.SlateDatabase(builder.Configuration["Database:ConnectionString"]));
+// A factory registration, so the container owns the data source and disposes it at shutdown.
+builder.Services.AddSingleton(_ => new Slate.Lib.Api.Database.SlateDatabase(builder.Configuration["Database:ConnectionString"]));
 builder.Services.AddHostedService<Slate.Lib.Api.Database.DatabaseStartupService>();
 builder.Services.Configure<ForwardedHeadersOptions>(options =>
 {

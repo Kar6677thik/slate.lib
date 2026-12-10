@@ -65,14 +65,22 @@ Each test creates a database named `slate_test_<random>` and drops it afterwards
 
 ## Backups and restores
 
-Backups go to the same restic repository as the other services, so there's one place to look.
+> **Planned.** This section describes the next phase 1 change. This PR doesn't include the database backup job, the restore drill or the Postgres manifests. Today, `deploy/backup/backup.sh` backs up only the files under `/data`.
 
-- **Nightly.** A CronJob runs `pg_dump --format=custom` and streams the output into restic with the tag `slate-db`. The same job backs up `/data` (assets, auth and state) with the tag `slate-files`. Retention: 7 daily, 4 weekly and 6 monthly snapshots, followed by `restic check`.
+Backups will go to the same restic repository as the other services, so there's one place to look.
+
+- **Nightly.** A CronJob runs `pg_dump --format=custom` and pipes the output into `restic backup --stdin --stdin-filename slate.dump --tag slate-db`. The same job backs up `/data` (assets, auth and state) with the tag `slate-files`. Retention: 7 daily, 4 weekly and 6 monthly snapshots, followed by `restic check`.
 - **Monthly restore drill.** A second CronJob restores the latest dump into a scratch database. It checks that `schema_migrations` is at the expected version and that item counts are non-zero, then drops the scratch database. A failed drill fails the job, and that failure shows up in cluster monitoring.
 - **Manual restore.**
   1. Scale the API to 0.
-  2. Run `restic dump latest --tag slate-db` and pipe the output into `pg_restore --clean --if-exists`.
+  2. Restore the latest dump into the library database:
+
+     ```bash
+     restic dump --tag slate-db latest /slate.dump \
+       | pg_restore --clean --if-exists --no-owner --dbname "$DATABASE_URL"
+     ```
+
   3. Scale the API back up.
   4. Check that `/v1/database` reports `Ready`.
 
-The k3s manifests for Postgres, the backup job and the drill live in `deploy/k3s`. Secrets come from the namespace's `offsite-backup` secret and are never stored in this repository.
+The k3s manifests for Postgres, the backup job and the drill will live in `deploy/k3s`. Secrets will come from the namespace's `offsite-backup` secret and are never stored in this repository.
