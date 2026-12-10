@@ -56,7 +56,10 @@ export async function mockSlate(page: Page, options: { generationEnabled?: boole
   const projectRequests: { action: string; path: string; kind?: string; refresh?: boolean }[] = [];
   const evolutionRequests: Array<{ action: string; scope: { kind: string; topic?: string; path?: string; noteId?: string; noteIds?: string[] }; refresh?: boolean }> = [];
   // Share links per note, as /v1/notes/{id}/shares lists them.
-  const shares = new Map<string, { id: string; noteId: string; label: string | null; createdAt: string; expiresAt: string | null; opens: number; lastOpenedAt: string | null }[]>();
+  type Share = { id: string; noteId: string | null; folder?: string; includeSubfolders?: boolean; label: string | null; createdAt: string; expiresAt: string | null; opens: number; lastOpenedAt: string | null };
+  const shares = new Map<string, Share[]>();
+  // Folder links, keyed by lower-case folder path, as /v1/folder-shares lists them.
+  const folderShares = new Map<string, Share[]>();
   // Comment threads per note, mirroring the canonical /v1/notes/{id}/comments contract.
   const comments = new Map<string, Array<Record<string, unknown> & { id: string; status: string; comments: Array<Record<string, unknown>> }>>();
   const threadView = (thread: { status: string; comments: Array<Record<string, unknown>>; anchor?: unknown }) => ({
@@ -505,6 +508,36 @@ export async function mockSlate(page: Page, options: { generationEnabled?: boole
       }
       return respond({}, 404);
     }
+    if (path === "v1/folder-shares") {
+      const folder = method === "POST" ? String(body.folder) : (url.searchParams.get("folder") ?? "");
+      const list = folderShares.get(folder.toLowerCase()) ?? [];
+      if (method === "GET") return respond(list);
+      if (method === "POST") {
+        const share: Share = { id: crypto.randomUUID(), noteId: null, folder, includeSubfolders: !!body.includeSubfolders, label: (body.label as string | null) ?? null, createdAt: new Date().toISOString(), expiresAt: body.expiresInDays ? new Date(Date.now() + Number(body.expiresInDays) * 86400000).toISOString() : null, opens: 0, lastOpenedAt: null };
+        folderShares.set(folder.toLowerCase(), [share, ...list]);
+        return respond({ share, url: "/s/" + "F".repeat(43) }, 201);
+      }
+    }
+    if (path === "v1/shares" && method === "GET") {
+      const listings = [
+        ...[...shares.values()].flat().map((share) => {
+          const note = notes.get(share.noteId!);
+          return { share, title: note?.title ?? "", path: note?.path ?? "" };
+        }),
+        ...[...folderShares.values()].flat().map((share) => ({ share, title: share.folder!.split("/").at(-1), path: share.folder })),
+      ];
+      return respond(listings.sort((a, b) => b.share.createdAt.localeCompare(a.share.createdAt)));
+    }
+    const anyShare = path.match(/^v1\/shares\/([a-f0-9-]{36})$/);
+    if (anyShare && method === "DELETE") {
+      for (const map of [shares, folderShares])
+        for (const [key, list] of map)
+          if (list.some((share) => share.id === anyShare[1])) {
+            map.set(key, list.filter((share) => share.id !== anyShare[1]));
+            return route.fulfill({ status: 204 });
+          }
+      return respond({}, 404);
+    }
     if (path === "v1/notes" && method === "POST") {
       const id = String(body.id ?? crypto.randomUUID());
       let name = String(body.name);
@@ -796,6 +829,7 @@ export async function mockSlate(page: Page, options: { generationEnabled?: boole
   return {
     notes,
     shares,
+    folderShares,
     folders,
     comments,
     notifications,

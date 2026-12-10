@@ -54,6 +54,28 @@ public sealed class NoteShareStoreTests
         for (var i = 0; i < NoteShareStore.MaxActivePerNote; i++) store.Create(fixture.NoteId, new(null, null));
         Assert.Throws<LibraryConflictException>(() => store.Create(fixture.NoteId, new(null, null)));
     }
+
+    [Fact]
+    public void FolderLinksAreCountedAndRevokedOnTheirOwn()
+    {
+        using var fixture = new TestLibrary();
+        var store = new NoteShareStore(Path.Combine(fixture.DerivedRoot, "shares.json"));
+        var (folderShare, token) = store.CreateForFolder("Science", new("Science", true, 7, "Class"));
+        store.Create(fixture.NoteId, new(null, null));
+
+        Assert.Equal("Science", folderShare.Folder);
+        Assert.True(folderShare.IncludeSubfolders);
+        Assert.Null(folderShare.NoteId);
+        Assert.Equal(folderShare.Id, Assert.Single(store.ListFolder("science")).Id); // Paths match without regard to case.
+        Assert.Single(store.List(fixture.NoteId));
+        Assert.Equal("Science", store.Open(token, count: false)!.Folder);
+
+        for (var i = 1; i < NoteShareStore.MaxActivePerFolder; i++) store.CreateForFolder("Science", new("Science", false, null, null));
+        Assert.Throws<LibraryConflictException>(() => store.CreateForFolder("Science", new("Science", false, null, null)));
+        Assert.False(store.Revoke(fixture.NoteId, folderShare.Id)); // Not a link on that note.
+        Assert.True(store.Revoke(folderShare.Id));
+        Assert.Null(store.Open(token, count: false));
+    }
 }
 
 public sealed class NoteShareApiTests
@@ -169,5 +191,90 @@ public sealed class NoteShareApiTests
         Assert.Equal(200, (await OnShareListener(factory, $"/v1/shared/{token}", method: "HEAD")).Response.StatusCode);
         // Pictures do not count as visits.
         Assert.Equal(0, factory.Services.GetRequiredService<NoteShareStore>().List(sharedId)[0].Opens);
+    }
+
+    [Fact]
+    public async Task AFolderLinkOpensTheFoldersNotesAsTheyAreNow()
+    {
+        using var fixture = new TestLibrary();
+        var device = new DeviceTokens(fixture.DeviceFile).Create("test");
+        using var factory = new Factory(fixture);
+        var library = factory.Services.GetRequiredService<LibraryStore>();
+        var assets = factory.Services.GetRequiredService<AssetStore>();
+        var picture = await assets.UploadAsync(Guid.NewGuid(), "diagram.png", "image/png", new MemoryStream(Png), Png.Length, null, CancellationToken.None);
+        Guid top = Guid.NewGuid(), second = Guid.NewGuid(), outside = Guid.NewGuid();
+        fixture.Write("Science/Top.md", $"---\nid: {top}\n---\n# Top\n\nSee [[Second]], [[A real note]] and [[Private]].\n\n{AssetReferences.ForNote("Science/Top.md", picture)}\n");
+        fixture.Write("Science/Second.md", $"---\nid: {second}\n---\n# Second\n\nPlain.\n");
+        fixture.Write("Other/Private.md", $"---\nid: {outside}\n---\n# Private\n\nNot shared.\n");
+        library.Refresh();
+
+        using var http = factory.CreateClient();
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", device);
+        Assert.Equal(HttpStatusCode.NotFound, (await http.PostAsJsonAsync("/v1/folder-shares", new CreateFolderShareRequest("Nowhere", false, null, null))).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsJsonAsync("/v1/folder-shares", new CreateFolderShareRequest("../Science", false, null, null))).StatusCode);
+        var response = await http.PostAsJsonAsync("/v1/folder-shares", new CreateFolderShareRequest("Science", false, 30, "Study group"));
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        var created = (await response.Content.ReadFromJsonAsync<CreatedNoteShare>())!;
+        var token = created.Url[3..];
+        Assert.Equal("Study group", Assert.Single((await http.GetFromJsonAsync<NoteShare[]>("/v1/folder-shares?folder=Science"))!).Label);
+        var listing = Assert.Single((await http.GetFromJsonAsync<NoteShareListing[]>("/v1/shares"))!);
+        Assert.Equal(("Science", "Science"), (listing.Title, listing.Path));
+
+        // The folder page lists only the notes directly in the folder; the subfolder stays closed.
+        var index = await Json(await OnShareListener(factory, "/v1/shared/" + token));
+        Assert.Equal("folder", index.GetProperty("kind").GetString());
+        Assert.Equal("Science", index.GetProperty("title").GetString());
+        Assert.Equal(["Second", "Top"], index.GetProperty("notes").EnumerateArray().Select(n => n.GetProperty("title").GetString()!).Order().ToArray());
+        Assert.Equal(404, (await OnShareListener(factory, $"/v1/shared/{token}/notes/{fixture.NoteId}")).Response.StatusCode);
+        Assert.Equal(404, (await OnShareListener(factory, $"/v1/shared/{token}/notes/{outside}")).Response.StatusCode);
+
+        // A note's links to the folder's other notes come with the ids the reader can open; links out of it don't.
+        var read = await OnShareListener(factory, $"/v1/shared/{token}/notes/{top}");
+        Assert.Equal(200, read.Response.StatusCode);
+        Assert.Equal(NoteShareEndpoints.NoIndex, read.Response.Headers["X-Robots-Tag"].ToString());
+        var view = await Json(read);
+        Assert.DoesNotContain("id:", view.GetProperty("markdown").GetString());
+        Assert.Equal("Science", view.GetProperty("folder").GetProperty("title").GetString());
+        var link = Assert.Single(view.GetProperty("links").EnumerateArray());
+        Assert.Equal(second, link.GetProperty("noteId").GetGuid());
+
+        // Attachments load through the note that embeds them, never through the folder's own address.
+        Assert.Equal(200, (await OnShareListener(factory, $"/v1/shared/{token}/notes/{top}/assets/{picture.Id}")).Response.StatusCode);
+        Assert.Equal(404, (await OnShareListener(factory, $"/v1/shared/{token}/notes/{second}/assets/{picture.Id}")).Response.StatusCode);
+        Assert.Equal(404, (await OnShareListener(factory, $"/v1/shared/{token}/assets/{picture.Id}")).Response.StatusCode);
+
+        // Membership is read live: a note added later appears, a note moved out closes.
+        Guid later = Guid.NewGuid();
+        fixture.Write("Science/Later.md", $"---\nid: {later}\n---\n# Later\n");
+        File.Move(Path.Combine(fixture.Root, "Science", "Second.md"), Path.Combine(fixture.Root, "Other", "Second.md"));
+        library.Refresh();
+        index = await Json(await OnShareListener(factory, "/v1/shared/" + token));
+        Assert.Equal(["Later", "Top"], index.GetProperty("notes").EnumerateArray().Select(n => n.GetProperty("title").GetString()!).Order().ToArray());
+        Assert.Equal(404, (await OnShareListener(factory, $"/v1/shared/{token}/notes/{second}")).Response.StatusCode);
+        Assert.Equal(2, (await http.GetFromJsonAsync<NoteShare[]>("/v1/folder-shares?folder=Science"))![0].Opens);
+
+        Assert.Equal(HttpStatusCode.NoContent, (await http.DeleteAsync($"/v1/shares/{created.Share.Id}")).StatusCode);
+        Assert.Equal(404, (await OnShareListener(factory, "/v1/shared/" + token)).Response.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await http.DeleteAsync($"/v1/shares/{created.Share.Id}")).StatusCode);
+    }
+
+    [Fact]
+    public async Task AFolderLinkWithSubfoldersOpensThemToo()
+    {
+        using var fixture = new TestLibrary();
+        using var factory = new Factory(fixture);
+        var (_, token) = factory.Services.GetRequiredService<NoteShareStore>().CreateForFolder("Science", new("Science", true, null, null));
+
+        var index = await Json(await OnShareListener(factory, "/v1/shared/" + token));
+        var note = Assert.Single(index.GetProperty("notes").EnumerateArray());
+        Assert.Equal(fixture.NoteId, note.GetProperty("id").GetGuid());
+        Assert.Equal("Databases", note.GetProperty("folder").GetString()); // Relative to the shared folder only.
+        Assert.Equal(200, (await OnShareListener(factory, $"/v1/shared/{token}/notes/{fixture.NoteId}")).Response.StatusCode);
+
+        // Renaming the folder away closes the link rather than following it.
+        Directory.Move(Path.Combine(fixture.Root, "Science"), Path.Combine(fixture.Root, "Physics"));
+        factory.Services.GetRequiredService<LibraryStore>().Refresh();
+        Assert.Equal(404, (await OnShareListener(factory, "/v1/shared/" + token)).Response.StatusCode);
+        Assert.Equal(404, (await OnShareListener(factory, $"/v1/shared/{token}/notes/{fixture.NoteId}")).Response.StatusCode);
     }
 }

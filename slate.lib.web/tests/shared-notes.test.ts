@@ -2,7 +2,8 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { isAllowedPath, DELETE, POST } from "@/app/api/slate/[...path]/route";
 import { GET as asset } from "@/app/s/[token]/assets/[id]/route";
-import { readSharedNote, shareUpstream, sharingAvailable } from "@/lib/server/shared-notes";
+import { GET as folderAsset } from "@/app/s/[token]/n/[noteId]/assets/[id]/route";
+import { readSharedFolderNote, readSharedNote, shareUpstream, sharingAvailable } from "@/lib/server/shared-notes";
 
 const token = "A".repeat(43);
 const id = "11111111-2222-4333-8444-555555555555";
@@ -15,6 +16,9 @@ it("lets owners manage links through the proxy but never forwards the public rea
   expect(isAllowedPath(`v1/notes/${id}/shares`)).toBe(true);
   expect(isAllowedPath(`v1/notes/${id}/shares/${id}`)).toBe(true);
   expect(isAllowedPath("v1/shares")).toBe(true);
+  expect(isAllowedPath(`v1/shares/${id}`)).toBe(true);
+  expect(isAllowedPath("v1/folder-shares")).toBe(true);
+  expect(isAllowedPath(`v1/shared/${token}/notes/${id}`)).toBe(false);
   expect(isAllowedPath(`v1/shared/${token}`)).toBe(false);
   expect(isAllowedPath(`v1/notes/${id}/shares/${id}/extra`)).toBe(false);
   expect(typeof DELETE).toBe("function");
@@ -84,4 +88,29 @@ it("makes links only when this web server can open them", async () => {
   );
   expect(response.status).toBe(503);
   expect(fetch).not.toHaveBeenCalled();
+});
+
+it("opens a folder link's page and the notes inside it, and nothing else", async () => {
+  vi.stubEnv("SLATE_SHARE_UPSTREAM_URL", "http://slate-api:8081");
+  const fetch = vi.fn(async (url: string) =>
+    url.endsWith(`/notes/${id}`)
+      ? Response.json({ title: "Inside", markdown: "x", links: [], folder: { title: "Course" } })
+      : Response.json({ kind: "folder", title: "Course", notes: [{ id, title: "Inside", folder: "" }], expiresAt: null }),
+  );
+  vi.stubGlobal("fetch", fetch);
+  expect(await readSharedNote("E".repeat(43))).toEqual({
+    state: "folder",
+    folder: { kind: "folder", title: "Course", notes: [{ id, title: "Inside", folder: "" }], expiresAt: null },
+  });
+  const inside = await readSharedFolderNote("F".repeat(43), id.toUpperCase());
+  expect(inside.state).toBe("open");
+  expect(fetch.mock.calls.at(-1)?.[0]).toBe(`http://slate-api:8081/v1/shared/${"F".repeat(43)}/notes/${id}`);
+
+  fetch.mockClear();
+  expect(await readSharedFolderNote("G".repeat(43), "../v1/status")).toEqual({ state: "closed" });
+  const bad = await folderAsset(new Request("https://web.example/"), { params: Promise.resolve({ token, noteId: "x", id }) });
+  expect(bad.status).toBe(404);
+  expect(fetch).not.toHaveBeenCalled();
+  await folderAsset(new Request("https://web.example/"), { params: Promise.resolve({ token, noteId: id, id }) });
+  expect(fetch.mock.calls[0]?.[0]).toBe(`http://slate-api:8081/v1/shared/${token}/notes/${id}/assets/${id}`);
 });

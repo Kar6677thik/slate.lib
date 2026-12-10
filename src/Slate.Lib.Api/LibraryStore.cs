@@ -172,6 +172,32 @@ public sealed partial class LibraryStore
         return parsed;
     }
 
+    /// <summary>Whether a folder (not the library root) exists. Throws ArgumentException for an invalid path.</summary>
+    public bool FolderExists(string relative)
+    {
+        lock (gate) return Directory.Exists(paths.Resolve(relative));
+    }
+
+    /// <summary>
+    /// The notes directly in a folder, or anywhere under it with <paramref name="includeSubfolders"/>, ordered by path.
+    /// Folder paths match without regard to case.
+    /// </summary>
+    public IReadOnlyList<LibraryEntry> NotesIn(string folder, bool includeSubfolders)
+    {
+        lock (gate)
+        {
+            var prefix = folder + "/";
+            var found = new List<LibraryEntry>();
+            foreach (var (id, relative) in notes)
+            {
+                if (!relative.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!includeSubfolders && relative.IndexOf('/', prefix.Length) >= 0) continue;
+                found.Add(new(Path.GetFileName(relative), relative, false, id, Load(relative).Title));
+            }
+            return [.. found.OrderBy(entry => entry.Path, StringComparer.OrdinalIgnoreCase)];
+        }
+    }
+
     public IReadOnlyList<LibraryNote> AllNotes()
     {
         lock (gate) return notes.Keys.Select(Read).ToArray();

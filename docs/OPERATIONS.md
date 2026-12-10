@@ -167,6 +167,15 @@ Every later build must use the same publisher identity/key and a higher version/
 
 When the Windows certificate approaches expiry, obtain a replacement for the same package publisher, update `WINDOWS_PFX_BASE64` and `WINDOWS_PFX_PASSWORD`, and distribute its public certificate through the same trusted channel before the first package signed by it. Preserve the retired private key with the release records. Android has no equivalent key rotation for this sideloaded package identity; preserve the original keystore.
 
+## Share links
+
+A share link gives anyone who has it a read-only view of one note, or of one folder. Links are made from a note's **Share note** button or a folder's **Share folder…** menu item. The sidebar's **Shared** page lists every working link and stops any of them. Links live in `<state>/shares.json`. Slate stores only a SHA-256 of each token, so a lost link can't be shown again; stop it and make a new one.
+
+- **Folder links are read live.** A note added to the folder later appears; a note moved out stops opening at once. Subfolders are included only if **Include subfolders** was ticked when the link was made.
+- **What a reader can see.** Links between notes the same link opens can be followed; links to anything else read as plain text. Nothing above the shared folder is shown: notes in subfolders show only their path below it.
+- **Renames.** A folder link points at the folder's path. Renaming or moving the folder turns the link off rather than following it. A note link follows its note through renames and moves.
+- **Limits.** Each note and each folder can have at most 20 active links, and the library at most 500. Reads on the share listener are capped at 300 requests a minute.
+
 ## Backup and restore
 
 The daily CronJob scales Slate to zero, waits for the pod to release the data root, and backs up the files (tag `slate-files`). It then dumps the library database (tag `slate-db`, file `/slate.dump`), restores the prior replica count, and runs retention (`7 daily`, `4 weekly`, `6 monthly`), prune and `restic check`. It records status and restores the replica count even on failure. Every snapshot uses `--host slate`, because the repository is shared with other services. The monthly `slate-restore-drill` CronJob restores the newest backups into scratch space and fails if they're stale, missing or unreadable. See docs/STORAGE.md for the database side and its manual restore.

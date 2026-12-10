@@ -15,7 +15,7 @@ import { useOptionalApi } from "@/lib/auth/context";
 import { resolveNoteHref } from "@/lib/markdown/links";
 import { normalizeMathDelimiters } from "@/lib/markdown/math";
 import { useOptionalWorkspace } from "@/features/notes/workspace-context";
-import type { Links } from "@/lib/api/contracts";
+import type { Links, SharedNoteLink } from "@/lib/api/contracts";
 import { IconButton } from "@/components/common/primitives";
 const Diagram = dynamic(() => import("./diagram"), { ssr: false });
 const MathReader = dynamic(() => import("./math-reader"), { ssr: false });
@@ -28,11 +28,27 @@ export type MarkdownProps = {
   /** Called with the source offset of a task list item whose checkbox the reader clicked. */
   onToggleTask?: (offset: number) => void;
   /**
-   * The token of a public share link. The note then renders on its own: links to other notes become plain text,
-   * and embedded files load through the link instead of the owner's session.
+   * A public share link's view of the note. The note then renders on its own: embedded files load through the link
+   * (at `assets/{id}` under `base`) instead of the owner's session, and links to other notes become plain text unless
+   * `notes` says the same link opens them, at `href(noteId)`.
    */
-  shared?: string;
+  shared?: SharedRendering;
 };
+export type SharedRendering = {
+  base: string;
+  notes?: SharedNoteLink[] | null;
+  href?: (noteId: string) => string;
+};
+/** The note a link points at, matching the way the reader names it: by raw text, target, or target#heading. */
+function matchLink<T extends { raw: string; target: string; heading?: string | null }>(links: T[] | null | undefined, target: string | null | undefined) {
+  return links?.find(
+    (l) =>
+      l.target === target ||
+      l.raw === target ||
+      l.raw === `[[${target}]]` ||
+      l.target + (l.heading ? "#" + l.heading : "") === target,
+  );
+}
 const outward = /^(?:https?:|mailto:|#)/i;
 function plain(children: ReactNode): string {
   return Children.toArray(children)
@@ -103,7 +119,7 @@ export function MarkdownBody({
   const w = useOptionalWorkspace();
   const signedIn = useOptionalApi();
   const api = shared ? null : signedIn;
-  const sharedAsset = (id: string) => `/s/${encodeURIComponent(shared!)}/assets/${id}`;
+  const sharedAsset = (id: string) => `${shared!.base}/assets/${id}`;
   const seen = new Map<string, number>();
   function heading(level: 1 | 2 | 3 | 4 | 5 | 6, children: ReactNode) {
     const base = headingSlug(plain(children));
@@ -201,22 +217,24 @@ export function MarkdownBody({
                 </a>
               );
             if (id) return <AssetView id={id} label={plain(children)} />;
-            // A shared page can't open the owner's other notes, so those links read as plain text.
-            if (shared && !outward.test(href ?? ""))
-              return <span className="shared-note-ref">{children}</span>;
             const wiki = href?.startsWith("/__slate/wiki?");
             const target = wiki
               ? new URL(href!, "https://slate.invalid").searchParams.get(
                   "target",
                 )
               : href;
-            const link = links?.outgoing.find(
-              (l) =>
-                l.target === target ||
-                l.raw === target ||
-                l.raw === `[[${target}]]` ||
-                l.target + (l.heading ? "#" + l.heading : "") === target,
-            );
+            // A shared page opens only the notes its link covers; links to the rest of the library read as plain text.
+            if (shared && !outward.test(href ?? "")) {
+              const open = shared.href && matchLink(shared.notes, target);
+              return open ? (
+                <a className="shared-note-link" href={shared.href!(open.noteId) + (open.heading ? "#" + headingSlug(open.heading) : "")}>
+                  {children}
+                </a>
+              ) : (
+                <span className="shared-note-ref">{children}</span>
+              );
+            }
+            const link = matchLink(links?.outgoing, target);
             if (w && (wiki || link)) {
               const byIdTarget = /^id:[0-9a-f-]{36}(?:#.*)?$/i.test(target ?? "");
               return (

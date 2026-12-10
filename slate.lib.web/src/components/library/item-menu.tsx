@@ -14,6 +14,7 @@ import {
   Pin,
   BrainCircuit,
   FolderCog,
+  Link2,
   type LucideIcon,
 } from "lucide-react";
 import {
@@ -26,6 +27,7 @@ import { useWorkspacePreferences } from "@/lib/storage/workspace-preferences";
 import { usePreferences } from "@/lib/storage/preferences";
 import { useMedia } from "@/hooks/use-media";
 import { Button } from "@/components/ui/button";
+import { ShareDialog } from "@/components/share/share-dialog";
 export type ItemMenuAction = {
   label: string;
   icon: LucideIcon;
@@ -45,6 +47,13 @@ export function ItemMenu({
   const local = useWorkspacePreferences(w.scope);
   const mobile = useMedia("(max-width: 767px)");
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [sharing, setSharing] = useState(false);
+  const shareDialog = sharing && (
+    <ShareDialog
+      target={{ kind: "folder", path: entry.path, name: entry.name }}
+      onClose={() => setSharing(false)}
+    />
+  );
   const favorite =
     !entry.isDirectory &&
     !!entry.id &&
@@ -126,6 +135,14 @@ export function ItemMenu({
           >
             <Pin size={18} />
             {pinned ? "Unpin folder" : "Pin folder"}
+          </Button>
+          <Button
+            role="menuitem"
+            variant="ghost"
+            onClick={() => choose(() => setSharing(true))}
+          >
+            <Link2 size={18} />
+            Share folder…
           </Button>
           <span className="mobile-action-separator" role="separator" />
           <Button
@@ -213,9 +230,11 @@ export function ItemMenu({
             {actions}
           </div>
         </Modal>
+        {shareDialog}
       </>
     );
   return (
+    <>
     <Menu.Root>
       <Menu.Trigger asChild>
         <IconButton label={`Actions for ${entry.name}`}>
@@ -263,6 +282,10 @@ export function ItemMenu({
               >
                 <Pin size={16} />
                 {pinned ? "Unpin folder" : "Pin folder"}
+              </Menu.Item>
+              <Menu.Item onSelect={() => setSharing(true)}>
+                <Link2 size={16} />
+                Share folder…
               </Menu.Item>
             </>
           ) : entry.id ? (
@@ -314,5 +337,7 @@ export function ItemMenu({
         </Menu.Content>
       </Menu.Portal>
     </Menu.Root>
+    {shareDialog}
+    </>
   );
 }

@@ -778,7 +778,7 @@ export function NoteWorkbench({ note }: { note: Note }) {
           </div>
         </form>
       </Modal>
-      {shareOpen && <ShareDialog note={note} onClose={() => setShareOpen(false)} />}
+      {shareOpen && <ShareDialog target={{ kind: "note", id: note.id, title: note.title }} onClose={() => setShareOpen(false)} />}
       {wikiExportOpen && (
         <WikiExportDialog
           note={note}

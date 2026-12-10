@@ -12,7 +12,8 @@ const allowedPaths = [
   /^v1\/notes\/[a-f0-9-]{36}\/(?:links|related|graph|restore|answer|append-preview|append-capture|wiki-export)$/,
   /^v1\/notes\/[a-f0-9-]{36}\/history(?:\/[a-f0-9]+)?$/,
   /^v1\/notes\/[a-f0-9-]{36}\/shares(?:\/[a-f0-9-]{36})?$/,
-  /^v1\/shares$/,
+  /^v1\/shares(?:\/[a-f0-9-]{36})?$/,
+  /^v1\/folder-shares$/,
   /^v1\/notes\/[a-f0-9-]{36}\/comments(?:\/[a-f0-9-]{36}\/(?:replies|status|visibility|comments\/[a-f0-9-]{36}\/delete))?$/,
   /^v1\/comments$/,
   /^v1\/notifications(?:\/(?:summary|read))?$/,
@@ -53,7 +54,7 @@ async function proxy(
   const path = (await params).path.join("/");
   if (!isAllowedPath(path)) return fail(404);
   // A link this web server could not open is never made: no share reader, or more than one backend behind it.
-  if (request.method === "POST" && /^v1\/notes\/[a-f0-9-]{36}\/shares$/.test(path) && !sharingAvailable())
+  if (request.method === "POST" && /^v1\/(?:notes\/[a-f0-9-]{36}\/shares|folder-shares)$/.test(path) && !sharingAvailable())
     return Response.json(
       { error: "Sharing isn't set up on this web server." },
       { status: 503, headers: { "Cache-Control": "no-store" } },

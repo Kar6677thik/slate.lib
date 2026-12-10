@@ -339,9 +339,12 @@ export interface SlateNotification {
 }
 export interface NotificationItem { notification: SlateNotification; fromThisDevice: boolean; unread: boolean }
 export interface NotificationPage { items: NotificationItem[]; unread: number; total: number; nextPage: number | null }
+/** A link opens one note (noteId) or one folder (folder, a library path), whose notes are read live. */
 export interface NoteShare {
   id: string;
-  noteId: string;
+  noteId?: string | null;
+  folder?: string | null;
+  includeSubfolders?: boolean;
   label?: string | null;
   createdAt: string;
   expiresAt?: string | null;
@@ -351,4 +354,20 @@ export interface NoteShare {
 /** The link's address is only ever returned here, once; Slate keeps just a hash of it. */
 export interface CreatedNoteShare { share: NoteShare; url: string }
 export interface NoteShareListing { share: NoteShare; title: string; path: string }
-export interface SharedNoteView { title: string; markdown: string; expiresAt?: string | null }
+/** In a folder link, links names the note's links to other notes the same link opens. */
+export interface SharedNoteView {
+  kind?: "note";
+  title: string;
+  markdown: string;
+  expiresAt?: string | null;
+  links?: SharedNoteLink[] | null;
+  folder?: { title: string } | null;
+}
+export interface SharedNoteLink { raw: string; target: string; heading?: string | null; noteId: string }
+/** A folder link's page: its notes' titles, with the subfolder each sits in ("" at the top). */
+export interface SharedFolderView {
+  kind: "folder";
+  title: string;
+  notes: { id: string; title: string; folder: string }[];
+  expiresAt?: string | null;
+}
