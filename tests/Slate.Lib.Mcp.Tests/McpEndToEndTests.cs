@@ -341,8 +341,22 @@ public sealed class McpEndToEndTests
             var resolved = Path.GetFullPath(path);
             if (!resolved.StartsWith(Path.GetFullPath(Path.GetTempPath()), StringComparison.OrdinalIgnoreCase) || !Path.GetFileName(resolved).StartsWith(prefix, StringComparison.Ordinal))
                 throw new InvalidOperationException("Unsafe test cleanup path.");
-            foreach (var file in Directory.EnumerateFiles(resolved, "*", SearchOption.AllDirectories)) File.SetAttributes(file, FileAttributes.Normal);
-            Directory.Delete(resolved, true);
+            // The in-process API host stops on its own thread, so its search index may still be closing
+            // (finishing merges and its final commit) for a few seconds after the test body ends.
+            for (var attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    if (!Directory.Exists(resolved)) return;
+                    foreach (var file in Directory.EnumerateFiles(resolved, "*", SearchOption.AllDirectories)) File.SetAttributes(file, FileAttributes.Normal);
+                    Directory.Delete(resolved, true);
+                    return;
+                }
+                catch (Exception exception) when (attempt < 100 && exception is IOException or UnauthorizedAccessException)
+                {
+                    Thread.Sleep(100);
+                }
+            }
         }
     }
 }
