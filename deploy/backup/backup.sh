@@ -16,23 +16,36 @@ replicas="$(kubectl -n "$namespace" get deployment "$deployment" -o jsonpath='{.
 
 finish() {
   result=$?
+  # Bring the API back first: nothing below may keep Slate down.
+  kubectl -n "$namespace" scale deployment "$deployment" --replicas="${replicas:-1}" >/dev/null || true
   if [ "$result" -eq 0 ]; then
     state="Succeeded"; detail="Encrypted backup of files${database_snapshot:+ and database} ($BACKUP_RUN_TAG) and integrity check completed."
   else
     state="Failed"; detail="Backup command failed with exit code $result."
     if [ -z "${set_complete:-}" ] && { [ -n "${snapshot:-}" ] || [ -n "${database_snapshot:-}" ]; }; then
-      # shellcheck disable=SC2086 # intentionally split: zero, one or two snapshot ids
-      restic forget ${snapshot:-} ${database_snapshot:-} >/dev/null 2>&1 || true
-      snapshot=""
-      detail="$detail The incomplete $BACKUP_RUN_TAG snapshots were forgotten."
+      # shellcheck disable=SC2086 # intentionally split: one or two snapshot ids
+      if restic forget ${snapshot:-} ${database_snapshot:-} >/dev/null 2>&1; then
+        snapshot=""
+        detail="$detail The incomplete $BACKUP_RUN_TAG snapshots were forgotten."
+      else
+        detail="$detail Forgetting the incomplete $BACKUP_RUN_TAG snapshots also failed; remove ${snapshot:-} ${database_snapshot:-} by hand."
+      fi
     fi
   fi
   mkdir -p /data/state
   printf '{"state":"%s","completedAt":"%s","snapshot":"%s","detail":"%s"}\n' "$state" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${snapshot:-unknown}" "$detail" > "$temporary_status"
   mv "$temporary_status" "$status_file"
-  kubectl -n "$namespace" scale deployment "$deployment" --replicas="${replicas:-1}" >/dev/null || true
   exit "$result"
 }
+
+# A Job created by hand from this CronJob isn't serialized with the scheduled one. Refuse to run alongside
+# another backup pod, so one job can't bring the API back in the middle of the other's quiet window.
+others="$(kubectl -n "$namespace" get pods -l app.kubernetes.io/name=slate,app.kubernetes.io/component=backup \
+  --field-selector=status.phase=Running -o name | grep -v "^pod/${HOSTNAME:-}\$" || true)"
+if [ -n "$others" ]; then
+  echo "Another backup is running ($others); not starting a second one." >&2
+  exit 75
+fi
 trap finish EXIT INT TERM
 
 # Files and database are captured in the same quiet window, so a restore brings back a matching pair.
