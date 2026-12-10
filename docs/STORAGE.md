@@ -82,10 +82,17 @@ Backups will go to the same restic repository as the other services, so there's 
        && echo "restore ok"
      ```
 
-     `$DATABASE_URL` must connect as the API's own role, with the same user as `Database__ConnectionString`. With `--no-owner`, restored objects belong to whichever role runs the restore. Restoring as a superuser would leave tables the API can't read.
+     `$DATABASE_URL` is a libpq URI, such as `postgresql://slate@slate-postgres:5432/slate`. It must use the same user, host and database as the API's `Database__ConnectionString`. Don't paste the Npgsql string itself: its `Key=Value;` form isn't valid for `pg_restore` or `psql`. Let libpq read the password from `PGPASSWORD` or `~/.pgpass` rather than putting it in the URI. With `--no-owner`, restored objects belong to whichever role runs the restore. Restoring as a superuser would leave tables the API can't read.
 
-     Go on only if it prints `restore ok`. Otherwise leave the API at 0 and investigate.
-  3. Using the API's connection string, check that the API's role can read the result. Both of these should succeed:
+     `pg_trgm` is a trusted extension, so the API's role creates and owns it when migration 0001 runs, and `--clean` can drop and recreate it. If an administrator installed it beforehand under another role, the drop fails and the restore rolls back. In that case, restore everything except the extension. Save the dump from `restic dump` as `slate.dump` first, because `-l` and `-L` need a file:
+
+     ```bash
+     pg_restore -l slate.dump | grep -v ' EXTENSION ' > restore.list
+     pg_restore -L restore.list --clean --if-exists --no-owner --single-transaction --exit-on-error --dbname "$DATABASE_URL" slate.dump
+     ```
+
+     Go on only if it prints `restore ok`. (The fallback commands above don't print it: there, check that `pg_restore` exits with status 0.) Otherwise leave the API at 0 and investigate.
+  3. Using the same libpq URI, check that the API's role can read the result. Both of these should succeed:
      - `psql "$DATABASE_URL" -c "select max(version) from schema_migrations"`
      - `psql "$DATABASE_URL" -c "select count(*) from items"`
   4. Scale the API back up.
