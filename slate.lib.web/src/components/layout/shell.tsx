@@ -516,8 +516,10 @@ export function Shell({
               <p className="fine-print">
                 Off by default. Turn on to show Ask Slate, meaning search,
                 knowledge analysis, and the other AI tools in this browser.
-                While off, this browser makes no AI requests. Reading and
-                comments work the same either way.
+                While off, this browser runs no AI analysis or AI search;
+                saves still tell the server which notes changed, so its
+                index is current if you turn AI on. Reading and comments
+                work the same either way.
               </p>
             </div>
             <button

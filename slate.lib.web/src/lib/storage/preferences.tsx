@@ -70,8 +70,8 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
           setPrefs((p) => {
             const next = { ...p, ...patch };
             try {
-              const { aiEnabled, ...rest } = next;
-              localStorage.setItem("slate.preferences", JSON.stringify({ ...rest, aiOptIn: aiEnabled }));
+              // aiEnabled is mirrored so an older build reading this record keeps the same choice.
+              localStorage.setItem("slate.preferences", JSON.stringify({ ...next, aiOptIn: next.aiEnabled }));
             } catch {}
             return next;
           });
