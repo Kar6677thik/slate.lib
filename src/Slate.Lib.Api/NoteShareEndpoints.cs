@@ -55,12 +55,12 @@ public static class NoteShareEndpoints
 
     public static void MapNoteShares(this WebApplication app)
     {
-        app.MapGet("/v1/notes/{id:guid}/shares", (LibraryStore library, NoteShareStore shares, Guid id) =>
+        app.MapGet("/v1/notes/{id:guid}/shares", (ILibraryStore library, NoteShareStore shares, Guid id) =>
         {
             library.Read(id);
             return shares.List(id);
         });
-        app.MapPost("/v1/notes/{id:guid}/shares", (LibraryStore library, NoteShareStore shares, Guid id, CreateNoteShareRequest request) =>
+        app.MapPost("/v1/notes/{id:guid}/shares", (ILibraryStore library, NoteShareStore shares, Guid id, CreateNoteShareRequest request) =>
         {
             library.Read(id);
             var (share, token) = shares.Create(id, request);
@@ -69,12 +69,12 @@ public static class NoteShareEndpoints
         });
         app.MapDelete("/v1/notes/{id:guid}/shares/{shareId:guid}", (NoteShareStore shares, Guid id, Guid shareId) =>
             shares.Revoke(id, shareId) ? Results.NoContent() : Results.Problem("No such active link on this note.", statusCode: 404));
-        app.MapGet("/v1/folder-shares", (LibraryStore library, NoteShareStore shares, string folder) =>
+        app.MapGet("/v1/folder-shares", (ILibraryStore library, NoteShareStore shares, string folder) =>
         {
             RequireFolder(library, folder);
             return shares.ListFolder(folder);
         });
-        app.MapPost("/v1/folder-shares", (LibraryStore library, NoteShareStore shares, CreateFolderShareRequest request) =>
+        app.MapPost("/v1/folder-shares", (ILibraryStore library, NoteShareStore shares, CreateFolderShareRequest request) =>
         {
             // Checked and stored under the library's writer lock, so a rename can't slip between them and leave a link to
             // a path that is already gone (and that a new folder could take).
@@ -87,7 +87,7 @@ public static class NoteShareEndpoints
         });
         app.MapDelete("/v1/shares/{shareId:guid}", (NoteShareStore shares, Guid shareId) =>
             shares.Revoke(shareId) ? Results.NoContent() : Results.Problem("No such active link.", statusCode: 404));
-        app.MapGet("/v1/shares", (LibraryStore library, NoteShareStore shares) =>
+        app.MapGet("/v1/shares", (ILibraryStore library, NoteShareStore shares) =>
         {
             var listings = new List<NoteShareListing>();
             foreach (var share in shares.ListAll())
@@ -105,7 +105,7 @@ public static class NoteShareEndpoints
         // Each read checks the token, the folder and the note's place in it, and takes its copy of the note, all under the
         // library's writer lock (library, then shares, as everywhere), so a rename can't land between the check and the copy.
         string[] reads = [HttpMethods.Get, HttpMethods.Head];
-        app.MapMethods("/v1/shared/{token}", reads, (HttpContext context, LibraryStore library, NoteShareStore shares, string token) => library.WithWriterLock(() =>
+        app.MapMethods("/v1/shared/{token}", reads, (HttpContext context, ILibraryStore library, NoteShareStore shares, string token) => library.WithWriterLock(() =>
         {
             // A HEAD probe (a link preview, a checker) is not a visit.
             var count = HttpMethods.IsGet(context.Request.Method);
@@ -121,9 +121,9 @@ public static class NoteShareEndpoints
             if (share.NoteId is not { } noteId || Read(library, noteId) is not { } note) return Closed();
             return Results.Ok(new SharedNoteView(note.Title, PublicBody(note), share.ExpiresAt));
         }));
-        app.MapMethods("/v1/shared/{token}/assets/{assetId:guid}", reads, (LibraryStore library, NoteShareStore shares, AssetStore assets, string token, Guid assetId) => library.WithWriterLock(() =>
+        app.MapMethods("/v1/shared/{token}/assets/{assetId:guid}", reads, (ILibraryStore library, NoteShareStore shares, AssetStore assets, string token, Guid assetId) => library.WithWriterLock(() =>
             shares.Open(token, count: false) is { NoteId: { } noteId } && Read(library, noteId) is { } note ? Attachment(assets, note, assetId) : Closed()));
-        app.MapMethods("/v1/shared/{token}/notes/{noteId:guid}", reads, (LibraryStore library, NoteShareStore shares, string token, Guid noteId) => library.WithWriterLock(() =>
+        app.MapMethods("/v1/shared/{token}/notes/{noteId:guid}", reads, (ILibraryStore library, NoteShareStore shares, string token, Guid noteId) => library.WithWriterLock(() =>
         {
             if (FolderNote(library, shares, token, noteId) is not var (share, note)) return Closed();
             var links = new List<SharedNoteLink>();
@@ -136,7 +136,7 @@ public static class NoteShareEndpoints
             catch (InvalidOperationException) { } // No link index: links read as plain text.
             return Results.Ok(new SharedNoteView(note.Title, PublicBody(note), share.ExpiresAt, Links: links, Folder: new(FolderTitle(share.Folder!))));
         }));
-        app.MapMethods("/v1/shared/{token}/notes/{noteId:guid}/assets/{assetId:guid}", reads, (LibraryStore library, NoteShareStore shares, AssetStore assets, string token, Guid noteId, Guid assetId) => library.WithWriterLock(() =>
+        app.MapMethods("/v1/shared/{token}/notes/{noteId:guid}/assets/{assetId:guid}", reads, (ILibraryStore library, NoteShareStore shares, AssetStore assets, string token, Guid noteId, Guid assetId) => library.WithWriterLock(() =>
             FolderNote(library, shares, token, noteId) is var (_, note) ? Attachment(assets, note, assetId) : Closed()));
     }
 
@@ -144,7 +144,7 @@ public static class NoteShareEndpoints
     /// A note a folder link opens right now: the link works, the folder still exists, and the note sits in it (or under
     /// it, when subfolders are included). Membership is checked at every read, so a note moved out closes at once.
     /// </summary>
-    private static (NoteShare Share, LibraryNote Note)? FolderNote(LibraryStore library, NoteShareStore shares, string token, Guid noteId)
+    private static (NoteShare Share, LibraryNote Note)? FolderNote(ILibraryStore library, NoteShareStore shares, string token, Guid noteId)
     {
         if (shares.Open(token, count: false) is not { Folder: { } folder } share) return null;
         if (!SafeFolderExists(library, folder)) { shares.Revoke(share.Id); return null; }
@@ -183,19 +183,19 @@ public static class NoteShareEndpoints
     /// library, so a folder made later at the old path never opens to an old link. Links whose folder vanished while the
     /// server was down close now.
     /// </summary>
-    public static void CloseLinksWhenFoldersMove(LibraryStore library, NoteShareStore shares)
+    public static void CloseLinksWhenFoldersMove(ILibraryStore library, NoteShareStore shares)
     {
         library.FoldersChanged += gone => shares.CloseFolders(gone, folder => SafeFolderExists(library, folder));
         try { shares.CloseFolders(null, folder => SafeFolderExists(library, folder)); }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException) { }
     }
 
-    private static void RequireFolder(LibraryStore library, string folder)
+    private static void RequireFolder(ILibraryStore library, string folder)
     {
         if (!library.FolderExists(folder)) throw new DirectoryNotFoundException();
     }
 
-    private static bool SafeFolderExists(LibraryStore library, string folder)
+    private static bool SafeFolderExists(ILibraryStore library, string folder)
     {
         try { return library.FolderExists(folder); }
         catch (ArgumentException) { return false; }
@@ -227,7 +227,7 @@ public static class NoteShareEndpoints
         return ids;
     }
 
-    private static LibraryNote? Read(LibraryStore library, Guid id)
+    private static LibraryNote? Read(ILibraryStore library, Guid id)
     {
         try { return library.Read(id); }
         catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException) { return null; }

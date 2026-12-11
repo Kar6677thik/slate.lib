@@ -119,8 +119,9 @@ builder.Services.AddSingleton(provider => new AssetDerivatives(provider.GetRequi
 builder.Services.AddSingleton(Microsoft.Extensions.Options.Options.Create(gitOptions));
 builder.Services.AddSingleton<GitSyncService>();
 builder.Services.AddSingleton<LibraryStore>();
+builder.Services.AddSingleton<ILibraryStore>(provider => provider.GetRequiredService<LibraryStore>());
 builder.Services.AddSingleton(_ => new NotificationStore(Path.Combine(stateRoot, "notifications.json")));
-builder.Services.AddSingleton(provider => new NoteCommentStore(provider.GetRequiredService<LibraryPaths>(), provider.GetRequiredService<LibraryStore>(), provider.GetRequiredService<GitSyncService>()));
+builder.Services.AddSingleton(provider => new NoteCommentStore(provider.GetRequiredService<LibraryPaths>(), provider.GetRequiredService<ILibraryStore>(), provider.GetRequiredService<GitSyncService>()));
 builder.Services.AddSingleton(tokens);
 builder.Services.AddSingleton(_ => new NoteShareStore(Path.Combine(stateRoot, "shares.json")));
 // The port of the share listener: unauthenticated, read-only, and serving share routes only. Unset: no share links open.
@@ -136,7 +137,7 @@ builder.Services.AddHostedService<Slate.Lib.Api.Database.DatabaseStartupService>
 // Phase 2 of docs/STORAGE.md: keep a checked copy of the library in the database. Database:Mirror=false turns it off.
 var mirrorEnabled = !string.Equals(builder.Configuration["Database:Mirror"], "false", StringComparison.OrdinalIgnoreCase);
 builder.Services.AddSingleton(provider => new Slate.Lib.Api.Database.LibraryMirrorService(
-    provider.GetRequiredService<Slate.Lib.Api.Database.SlateDatabase>(), provider.GetRequiredService<LibraryStore>(), provider.GetRequiredService<AssetStore>(),
+    provider.GetRequiredService<Slate.Lib.Api.Database.SlateDatabase>(), provider.GetRequiredService<ILibraryStore>(), provider.GetRequiredService<AssetStore>(),
     mirrorEnabled, provider.GetRequiredService<ILogger<Slate.Lib.Api.Database.LibraryMirrorService>>()));
 builder.Services.AddHostedService(provider => provider.GetRequiredService<Slate.Lib.Api.Database.LibraryMirrorService>());
 builder.Services.Configure<ForwardedHeadersOptions>(options =>
@@ -152,7 +153,7 @@ app.UseForwardedHeaders();
 app.Logger.LogInformation("Reading library at {LibraryRoot}", paths.Root);
 try
 {
-    NoteShareEndpoints.CloseLinksWhenFoldersMove(app.Services.GetRequiredService<LibraryStore>(), app.Services.GetRequiredService<NoteShareStore>());
+    NoteShareEndpoints.CloseLinksWhenFoldersMove(app.Services.GetRequiredService<ILibraryStore>(), app.Services.GetRequiredService<NoteShareStore>());
     if (!tokens.Load().Any(device => device.RevokedAt is null))
         app.Logger.LogWarning("No active devices are configured. API access remains denied until --create-device-token is run.");
 }
@@ -234,7 +235,7 @@ app.MapPost("/v1/database/mirror", async (Slate.Lib.Api.Database.SlateDatabase d
     !mirror.Enabled || database.Status.State != "Ready"
         ? Results.Problem("The database copy is off or the database isn't ready.", statusCode: 409)
         : Results.Ok(await mirror.RunAsync(cancellationToken, manual: true)));
-app.MapGet("/v1/status", (LibraryStore library, SearchIndex search, LinkIndex links, GitSyncService git, OperationalHealth health) =>
+app.MapGet("/v1/status", (ILibraryStore library, SearchIndex search, LinkIndex links, GitSyncService git, OperationalHealth health) =>
 {
     var backup = health.ReadBackupStatus();
     return new LibraryStatus(library.LibraryId, library.NoteCount, library.LibraryVersion, search.SearchVersion, search.State, git.Status,
@@ -247,20 +248,20 @@ app.MapGet("/v1/releases/{filename}", (UpdateCatalog updates, string filename) =
     var release = updates.Open(filename);
     return Results.File(release.Path, "application/octet-stream", release.Metadata.FileName, enableRangeProcessing: true);
 });
-app.MapGet("/v1/library", (LibraryStore library, string? path, int? page) => library.List(path ?? "", page ?? 0));
+app.MapGet("/v1/library", (ILibraryStore library, string? path, int? page) => library.List(path ?? "", page ?? 0));
 IResult NoteResult(HttpContext context, LibraryNote note)
 {
     context.Response.Headers.ETag = note.Revision;
     return context.Request.Headers.IfNoneMatch.ToString() == note.Revision ? Results.StatusCode(304) : Results.Ok(note);
 }
-app.MapGet("/v1/notes/by-path", (HttpContext context, LibraryStore library, string path) => NoteResult(context, library.ReadPath(path)));
-app.MapGet("/v1/notes/{id:guid}", (HttpContext context, LibraryStore library, Guid id) => NoteResult(context, library.Read(id)));
-app.MapGet("/v1/notes/{id:guid}/links", (LibraryStore library, Guid id) => library.Links(id));
-app.MapGet("/v1/links/issues", (LibraryStore library, int? page) => library.LinkIssues(page ?? 0));
-app.MapGet("/v1/notes/{id:guid}/wiki-export", (LibraryStore library, Guid id) => library.PreviewWikiExport(id));
-app.MapPost("/v1/notes/{id:guid}/wiki-export", (LibraryStore library, Guid id, WikiExportRequest request) => library.ApplyWikiExport(id, request));
-app.MapPost("/v1/notes/{id:guid}/link-repair/preview", (LibraryStore library, Guid id, LinkRepairRequest request) => library.PreviewLinkRepair(id, request));
-app.MapPost("/v1/notes/{id:guid}/link-repair/apply", (LibraryStore library, Guid id, LinkRepairRequest request) => library.ApplyLinkRepair(id, request));
+app.MapGet("/v1/notes/by-path", (HttpContext context, ILibraryStore library, string path) => NoteResult(context, library.ReadPath(path)));
+app.MapGet("/v1/notes/{id:guid}", (HttpContext context, ILibraryStore library, Guid id) => NoteResult(context, library.Read(id)));
+app.MapGet("/v1/notes/{id:guid}/links", (ILibraryStore library, Guid id) => library.Links(id));
+app.MapGet("/v1/links/issues", (ILibraryStore library, int? page) => library.LinkIssues(page ?? 0));
+app.MapGet("/v1/notes/{id:guid}/wiki-export", (ILibraryStore library, Guid id) => library.PreviewWikiExport(id));
+app.MapPost("/v1/notes/{id:guid}/wiki-export", (ILibraryStore library, Guid id, WikiExportRequest request) => library.ApplyWikiExport(id, request));
+app.MapPost("/v1/notes/{id:guid}/link-repair/preview", (ILibraryStore library, Guid id, LinkRepairRequest request) => library.PreviewLinkRepair(id, request));
+app.MapPost("/v1/notes/{id:guid}/link-repair/apply", (ILibraryStore library, Guid id, LinkRepairRequest request) => library.ApplyLinkRepair(id, request));
 app.MapPost("/v1/assets", async (HttpRequest request, AssetStore assets, CancellationToken cancellationToken) =>
 {
     if (!Guid.TryParse(request.Query["id"], out var id)) throw new ArgumentException("An asset ID is required.");
@@ -269,50 +270,50 @@ app.MapPost("/v1/assets", async (HttpRequest request, AssetStore assets, Cancell
     return Results.Created($"/v1/assets/{metadata.Id:D}/metadata", metadata);
 });
 app.MapGet("/v1/assets/{id:guid}/metadata", (AssetStore assets, Guid id) => assets.ReadMetadata(id));
-app.MapGet("/v1/assets", (LibraryStore library, int? page, bool? unreferenced) => library.ListAssets(page ?? 0, unreferenced ?? false));
-app.MapGet("/v1/assets/{id:guid}/references", (LibraryStore library, Guid id, int? page) => library.AssetNotes(id, page ?? 0));
+app.MapGet("/v1/assets", (ILibraryStore library, int? page, bool? unreferenced) => library.ListAssets(page ?? 0, unreferenced ?? false));
+app.MapGet("/v1/assets/{id:guid}/references", (ILibraryStore library, Guid id, int? page) => library.AssetNotes(id, page ?? 0));
 app.MapGet("/v1/assets/{id:guid}/thumbnail", async (AssetDerivatives derived, Guid id, CancellationToken token) => Results.File(await derived.ThumbnailAsync(id, token), "image/png"));
 app.MapGet("/v1/assets/{id:guid}/text", (AssetDerivatives derived, Guid id) => derived.Read(id));
 app.MapPost("/v1/assets/{id:guid}/extract", (AssetDerivatives derived, Guid id) => Results.Accepted($"/v1/assets/{id:D}/text", derived.Start(id)));
-app.MapGet("/v1/assets/{id:guid}/cleanup", (LibraryStore library, Guid id) => library.PreviewAssetCleanup(id));
-app.MapPost("/v1/assets/{id:guid}/cleanup", (LibraryStore library, Guid id, AssetCleanupRequest request) => library.CleanupAsset(id, request));
+app.MapGet("/v1/assets/{id:guid}/cleanup", (ILibraryStore library, Guid id) => library.PreviewAssetCleanup(id));
+app.MapPost("/v1/assets/{id:guid}/cleanup", (ILibraryStore library, Guid id, AssetCleanupRequest request) => library.CleanupAsset(id, request));
 app.MapGet("/v1/assets/{id:guid}", (AssetStore assets, Guid id) =>
 {
     var item = assets.Open(id);
     return Results.File(item.Path, item.Metadata.ContentType,
         item.Metadata.InlineImage ? null : item.Metadata.OriginalFilename, enableRangeProcessing: true);
 });
-app.MapPost("/v1/notes", (HttpContext context, LibraryStore library, NotificationStore notifications, CreateNoteRequest request) =>
+app.MapPost("/v1/notes", (HttpContext context, ILibraryStore library, NotificationStore notifications, CreateNoteRequest request) =>
 {
     var note = library.CreateNote(request);
     Notify(app, () => notifications.NotesAdded(Actor(context), "created", [note]));
     return Results.Created($"/v1/notes/{note.Id:D}", note);
 });
-app.MapPost("/v1/captures", (HttpContext context, LibraryStore library, NotificationStore notifications, CaptureNoteRequest request) =>
+app.MapPost("/v1/captures", (HttpContext context, ILibraryStore library, NotificationStore notifications, CaptureNoteRequest request) =>
 {
     var note = library.Capture(request);
     Notify(app, () => notifications.NotesAdded(Actor(context), "captured", [note]));
     return Results.Created($"/v1/notes/{note.Id:D}", note);
 });
-IResult UpdateNoteResult(HttpContext context, LibraryStore library, Guid id, UpdateNoteRequest request)
+IResult UpdateNoteResult(HttpContext context, ILibraryStore library, Guid id, UpdateNoteRequest request)
 {
     var expected = context.Request.Headers.IfMatch.ToString();
     if (string.IsNullOrWhiteSpace(expected)) return Results.Problem("If-Match is required.", statusCode: 428);
     return Results.Ok(library.Update(id, request with { Revision = expected }));
 }
 app.MapPut("/v1/notes/{id:guid}", UpdateNoteResult);
-app.MapPost("/v1/folders", (LibraryStore library, CreateFolderRequest request) => Results.Created("/v1/library?path=" + Uri.EscapeDataString(request.ParentPath), library.CreateFolder(request)));
-app.MapGet("/v1/library/item", (LibraryStore library, string path) => library.Details(path));
-app.MapPost("/v1/library/rename", (LibraryStore library, RenameItemRequest request) => library.Rename(request));
-app.MapPost("/v1/library/move", (LibraryStore library, TransferItemRequest request) => library.Move(request));
-app.MapPost("/v1/library/copy", (HttpContext context, LibraryStore library, NotificationStore notifications, TransferItemRequest request) =>
+app.MapPost("/v1/folders", (ILibraryStore library, CreateFolderRequest request) => Results.Created("/v1/library?path=" + Uri.EscapeDataString(request.ParentPath), library.CreateFolder(request)));
+app.MapGet("/v1/library/item", (ILibraryStore library, string path) => library.Details(path));
+app.MapPost("/v1/library/rename", (ILibraryStore library, RenameItemRequest request) => library.Rename(request));
+app.MapPost("/v1/library/move", (ILibraryStore library, TransferItemRequest request) => library.Move(request));
+app.MapPost("/v1/library/copy", (HttpContext context, ILibraryStore library, NotificationStore notifications, TransferItemRequest request) =>
 {
     var result = library.Copy(request);
     Notify(app, () => notifications.NotesAdded(Actor(context), "copied", library.NotesAt(result.Path)));
     return result;
 });
-app.MapPost("/v1/library/bulk/preview", (LibraryStore library, BulkOperationRequest request) => library.PreviewBulk(request));
-app.MapPost("/v1/library/bulk/apply", (HttpContext context, LibraryStore library, NotificationStore notifications, BulkApplyRequest request) =>
+app.MapPost("/v1/library/bulk/preview", (ILibraryStore library, BulkOperationRequest request) => library.PreviewBulk(request));
+app.MapPost("/v1/library/bulk/apply", (HttpContext context, ILibraryStore library, NotificationStore notifications, BulkApplyRequest request) =>
 {
     var result = library.ApplyBulk(request);
     Notify(app, () =>
@@ -324,24 +325,24 @@ app.MapPost("/v1/library/bulk/apply", (HttpContext context, LibraryStore library
     });
     return result;
 });
-app.MapPost("/v1/offline/replay", (LibraryStore library, ReplayNoteRequest request) => library.Replay(request));
-app.MapPost("/v1/sync/merge-preview", async (LibraryStore library, GitSyncService git, CancellationToken token) => await git.PreviewSafeMergeAsync(library, token));
-app.MapPost("/v1/sync/merge/{id:guid}", async (LibraryStore library, GitSyncService git, Guid id, CancellationToken token) => await git.ApplySafeMergeAsync(library, id, token));
-app.MapGet("/v1/history/deleted", async (LibraryStore library, GitSyncService git, CancellationToken token) => await git.RecoverableAsync(library, token));
+app.MapPost("/v1/offline/replay", (ILibraryStore library, ReplayNoteRequest request) => library.Replay(request));
+app.MapPost("/v1/sync/merge-preview", async (ILibraryStore library, GitSyncService git, CancellationToken token) => await git.PreviewSafeMergeAsync(library, token));
+app.MapPost("/v1/sync/merge/{id:guid}", async (ILibraryStore library, GitSyncService git, Guid id, CancellationToken token) => await git.ApplySafeMergeAsync(library, id, token));
+app.MapGet("/v1/history/deleted", async (ILibraryStore library, GitSyncService git, CancellationToken token) => await git.RecoverableAsync(library, token));
 app.MapGet("/v1/notes/{id:guid}/graph", (LinkIndex links, Guid id, int? depth, int? limit, string? folder, string? type) => links.Graph(id, depth ?? 1, limit ?? 40, folder, type));
 app.MapGet("/v1/notes/{id:guid}/related", (LinkIndex links, Guid id) => links.Related(id));
 app.MapGet("/v1/rediscovery/{view}", (LinkIndex links, string view, DateOnly today, int? page) => links.Rediscover(view, today, page ?? 0));
-app.MapPost("/v1/notes/{id:guid}/restore", async (HttpContext context, LibraryStore library, GitSyncService git, NotificationStore notifications, Guid id, RestoreNoteRequest request, CancellationToken token) =>
+app.MapPost("/v1/notes/{id:guid}/restore", async (HttpContext context, ILibraryStore library, GitSyncService git, NotificationStore notifications, Guid id, RestoreNoteRequest request, CancellationToken token) =>
 {
     var restored = await git.RestoreAsync(library, id, request, token);
     if (restored.Id != id) Notify(app, () => notifications.NotesAdded(Actor(context), "restored", [restored]));
     return restored;
 });
-app.MapGet("/v1/library/bulk/{id:guid}", (LibraryStore library, Guid id) => library.BulkStatus(id));
-app.MapPost("/v1/workflows/daily", (LibraryStore library, DailyNoteRequest request) => library.Daily(request));
-app.MapPost("/v1/notes/{id:guid}/answer", (LibraryStore library, Guid id, AnswerQuestionRequest request) => library.AnswerQuestion(id, request));
-app.MapGet("/v1/notes/{id:guid}/append-preview", (LibraryStore library, Guid id, Guid captureId) => library.PreviewCaptureAppend(id, captureId));
-app.MapPost("/v1/notes/{id:guid}/append-capture", (LibraryStore library, Guid id, AppendCaptureRequest request) => library.AppendCapture(id, request));
+app.MapGet("/v1/library/bulk/{id:guid}", (ILibraryStore library, Guid id) => library.BulkStatus(id));
+app.MapPost("/v1/workflows/daily", (ILibraryStore library, DailyNoteRequest request) => library.Daily(request));
+app.MapPost("/v1/notes/{id:guid}/answer", (ILibraryStore library, Guid id, AnswerQuestionRequest request) => library.AnswerQuestion(id, request));
+app.MapGet("/v1/notes/{id:guid}/append-preview", (ILibraryStore library, Guid id, Guid captureId) => library.PreviewCaptureAppend(id, captureId));
+app.MapPost("/v1/notes/{id:guid}/append-capture", (ILibraryStore library, Guid id, AppendCaptureRequest request) => library.AppendCapture(id, request));
 app.MapGet("/v1/comments", (NoteCommentStore comments, string? status, bool? awaitingReply, int? page) => comments.Inbox(status, awaitingReply ?? false, page ?? 0));
 app.MapGet("/v1/notes/{id:guid}/comments", (NoteCommentStore comments, Guid id) => comments.Read(id));
 app.MapPost("/v1/notes/{id:guid}/comments", (HttpContext context, NoteCommentStore comments, NotificationStore notifications, Guid id, CreateCommentThreadRequest request) =>
@@ -367,18 +368,18 @@ app.MapPost("/v1/notes/{id:guid}/comments/{threadId:guid}/comments/{commentId:gu
 {
     comments.DeleteComment(id, threadId, commentId); return Results.NoContent();
 });
-app.MapPost("/v1/library/delete", (LibraryStore library, DeleteItemRequest request) => library.Delete(request));
-app.MapPost("/v1/library/refresh", (LibraryStore library) => { library.Refresh(); return Results.NoContent(); });
-app.MapGet("/v1/search", (LibraryStore library, string? q, int? page, int? pageSize) => library.Search(q ?? "", page ?? 0, pageSize ?? 20));
-app.MapGet("/v1/views/{view}", (LibraryStore library, string view, int? page, int? pageSize) => library.SmartView(view, page ?? 0, pageSize ?? 20));
-app.MapPost("/v1/search/rebuild", (LibraryStore library, SearchIndex search) => Results.Ok(new { indexed = search.Rebuild(library.AllNotes()) }));
-app.MapPost("/v1/git/flush", async (GitSyncService git, LibraryStore library, CancellationToken cancellationToken) =>
+app.MapPost("/v1/library/delete", (ILibraryStore library, DeleteItemRequest request) => library.Delete(request));
+app.MapPost("/v1/library/refresh", (ILibraryStore library) => { library.Refresh(); return Results.NoContent(); });
+app.MapGet("/v1/search", (ILibraryStore library, string? q, int? page, int? pageSize) => library.Search(q ?? "", page ?? 0, pageSize ?? 20));
+app.MapGet("/v1/views/{view}", (ILibraryStore library, string view, int? page, int? pageSize) => library.SmartView(view, page ?? 0, pageSize ?? 20));
+app.MapPost("/v1/search/rebuild", (ILibraryStore library, SearchIndex search) => Results.Ok(new { indexed = search.Rebuild(library.AllNotes()) }));
+app.MapPost("/v1/git/flush", async (GitSyncService git, ILibraryStore library, CancellationToken cancellationToken) =>
 {
     await git.FlushAsync(library, cancellationToken); return Results.Ok(git.Status);
 });
-app.MapPost("/v1/sync", async (GitSyncService git, LibraryStore library, CancellationToken cancellationToken) =>
+app.MapPost("/v1/sync", async (GitSyncService git, ILibraryStore library, CancellationToken cancellationToken) =>
     Results.Ok((await git.SynchronizeAsync(library, cancellationToken)).Status));
-app.MapGet("/v1/notes/{id:guid}/history", async (Guid id, LibraryStore library, GitSyncService git, CancellationToken cancellationToken) =>
+app.MapGet("/v1/notes/{id:guid}/history", async (Guid id, ILibraryStore library, GitSyncService git, CancellationToken cancellationToken) =>
 {
     await git.FlushAsync(library, cancellationToken);
     return Results.Ok(await git.HistoryAsync(id, library.Read(id).Path, cancellationToken));

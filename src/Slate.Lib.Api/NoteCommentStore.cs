@@ -10,7 +10,7 @@ namespace Slate.Lib.Api;
 /// the Library like notes. The note's Markdown is never changed. Files are read on demand, so a Git import is picked
 /// up without a cache to invalidate.
 /// </summary>
-public sealed class NoteCommentStore(LibraryPaths paths, LibraryStore library, GitSyncService? git = null)
+public sealed class NoteCommentStore(LibraryPaths paths, ILibraryStore library, GitSyncService? git = null)
 {
     public const string RelativeDirectory = ".slate/comments";
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };

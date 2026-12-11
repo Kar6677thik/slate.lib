@@ -85,7 +85,7 @@ public sealed partial class GitSyncService
                  now - first >= TimeSpan.FromSeconds(Math.Max(1, options.CommitMaximumSeconds)));
     }
 
-    public async Task<bool> FlushAsync(LibraryStore library, CancellationToken cancellationToken = default)
+    public async Task<bool> FlushAsync(ILibraryStore library, CancellationToken cancellationToken = default)
     {
         if (!IsRepository) return false;
         await gate.WaitAsync(cancellationToken);
@@ -93,10 +93,10 @@ public sealed partial class GitSyncService
         finally { gate.Release(); }
     }
 
-    public Task<GitSynchronization> SynchronizeAsync(LibraryStore library, CancellationToken cancellationToken = default) =>
+    public Task<GitSynchronization> SynchronizeAsync(ILibraryStore library, CancellationToken cancellationToken = default) =>
         SynchronizeAsync(library, periodic: false, cancellationToken);
 
-    internal async Task<GitSynchronization> SynchronizeAsync(LibraryStore library, bool periodic, CancellationToken cancellationToken)
+    internal async Task<GitSynchronization> SynchronizeAsync(ILibraryStore library, bool periodic, CancellationToken cancellationToken)
     {
         if (!IsRepository) return new(false, [], Status);
         await gate.WaitAsync(cancellationToken);
@@ -551,7 +551,7 @@ public sealed partial class GitSyncService
         throw new InvalidOperationException("Git import recovery requires operator attention; HEAD matches neither recorded state.");
     }
 
-    private GitSyncState ConfirmSuccessfulRemoteState(LibraryStore library, string remoteHead, string detail)
+    private GitSyncState ConfirmSuccessfulRemoteState(ILibraryStore library, string remoteHead, string detail)
     {
         return library.WithWriterLock(() =>
         {
@@ -574,7 +574,7 @@ public sealed partial class GitSyncService
     private sealed record SyncDecision(string Relationship, bool Imported, bool NormalizedIds, IReadOnlyList<string> ChangedPaths, string LocalHead);
 }
 
-public sealed class GitBackgroundService(GitSyncService git, LibraryStore library, ILogger<GitBackgroundService> logger, IOptions<GitOptions> options) : BackgroundService
+public sealed class GitBackgroundService(GitSyncService git, ILibraryStore library, ILogger<GitBackgroundService> logger, IOptions<GitOptions> options) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {

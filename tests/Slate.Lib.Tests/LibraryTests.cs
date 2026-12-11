@@ -5,6 +5,7 @@ using System.Text;
 using System.Diagnostics;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Slate.Lib.Api;
@@ -593,6 +594,15 @@ public sealed class ApiTests
             builder.UseSetting("Git:StatePath", Path.Combine(fixture.DerivedRoot, "state"));
             builder.UseSetting("Git:SyncIntervalSeconds", "3600");
         }
+    }
+
+    [Fact]
+    public void TheApiHasOneLibraryStoreWhicheverWayItIsAskedFor()
+    {
+        // Two stores over the same files would each keep their own index and writer lock.
+        using var fixture = new TestLibrary();
+        using var factory = new Factory(fixture);
+        Assert.Same(factory.Services.GetRequiredService<LibraryStore>(), factory.Services.GetRequiredService<ILibraryStore>());
     }
 
     [Fact]

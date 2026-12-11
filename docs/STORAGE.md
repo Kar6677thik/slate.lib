@@ -45,6 +45,36 @@ While the Markdown library is still the source of truth, the API keeps a copy of
 - **Turning it off.** Set `Database__Mirror=false`. The copy stays in the database, unused.
 - **Not yet copied.** Comments, share links, notifications and devices still live in their files. They move at cutover.
 
+## The cutover (phase 3, planned)
+
+Phase 3 makes the database the library's source of truth. Callers depend on `ILibraryStore`; `LibraryStore` (Markdown files) is one implementation and a database-backed store will be the other, so no response changes whichever one serves.
+
+What stays the same for clients:
+- A note's revision stays the SHA-256 of its id, path and source, so an `If-Match` taken before the switch still works after it.
+- Lookups by path stay exact-case on Linux, and new names are still refused when they match an existing one ignoring case.
+- Folder pages keep their order (folders first, then names ignoring case).
+- Errors keep their status codes.
+
+How it's kept safe:
+- **Write-through export.** After the switch, every change is still written to the Markdown files, and Git keeps committing them. So history, restore and recovery work unchanged, and switching back loses nothing. A failed export never fails the request: a verifier compares the files with the database every few seconds and rewrites any that differ.
+- **The switch.** It's a setting (`Library__Store`). Before the first switch, the API copies the files into the database one last time and requires an exact match. Switching back first brings the files up to date from the database and checks them.
+- **What stays where.** Search (Lucene) and links stay in memory, loaded from whichever store serves. Devices stay in their file, so authentication never depends on the database.
+- **Comments, shares and notifications** move into the database, with their JSON files kept as an export.
+- **Git history** is imported into `item_versions` last, once everything else runs from the database.
+
+The work lands in small pull requests, each safe to deploy alone:
+1. The `ILibraryStore` seam (done).
+2. A contract test suite that runs against the file store, and later against both.
+3. A schema change: deleting a note keeps its versions, comments and shares (they come back on recovery); folder shares fit the `shares` table; tables for bulk operations and replay receipts; the library records which store is serving.
+4. Database reads, compared against file reads in production before anything depends on them.
+5. Database writes.
+6. Bulk operations and replay.
+7. The write-through export and its verifier.
+8. Comments.
+9. The switch itself, with the checks above and switching back. Then production switches.
+10. Shares and notifications.
+11. Git history into `item_versions`.
+
 ## Migrations
 
 - Migrations are embedded SQL files in `src/Slate.Lib.Api/Database/Migrations`, named `NNNN_name.sql` and numbered from 1 with no gaps.

@@ -6,7 +6,7 @@ namespace Slate.Lib.Api;
 public sealed partial class GitSyncService
 {
     private bool HasUntrackedManagedFiles(CancellationToken token) => RunRequiredAsync(["ls-files", "--others", "--exclude-standard", "-z"], token).GetAwaiter().GetResult().StdOut.Split('\0', StringSplitOptions.RemoveEmptyEntries).Any(IsManagedPath);
-    public async Task<SafeGitMergePreview> PreviewSafeMergeAsync(LibraryStore library, CancellationToken token = default)
+    public async Task<SafeGitMergePreview> PreviewSafeMergeAsync(ILibraryStore library, CancellationToken token = default)
     {
         // Normal sync fetches and validates the remote but deliberately leaves divergent heads untouched.
         var sync = await SynchronizeAsync(library, token);
@@ -38,7 +38,7 @@ public sealed partial class GitSyncService
         await AtomicJson.WriteAsync(Path.Combine(OperationStatePath, "merge", preview.Id + ".json"), preview, new(JsonSerializerDefaults.Web), token);
         return preview;
     }
-    public async Task<GitSyncState> ApplySafeMergeAsync(LibraryStore library, Guid id, CancellationToken token = default)
+    public async Task<GitSyncState> ApplySafeMergeAsync(ILibraryStore library, Guid id, CancellationToken token = default)
     {
         await gate.WaitAsync(token);
         try

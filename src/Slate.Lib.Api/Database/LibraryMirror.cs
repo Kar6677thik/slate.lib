@@ -313,7 +313,7 @@ public static class LibraryMirror
 /// whether they match. Off when <c>Database:Mirror</c> is false. Nothing reads from the copy yet, so a failure here never
 /// affects notes.
 /// </summary>
-public sealed class LibraryMirrorService(SlateDatabase database, LibraryStore library, AssetStore assets, bool enabled, ILogger<LibraryMirrorService> logger) : BackgroundService
+public sealed class LibraryMirrorService(SlateDatabase database, ILibraryStore library, AssetStore assets, bool enabled, ILogger<LibraryMirrorService> logger) : BackgroundService
 {
     private static readonly TimeSpan Poll = TimeSpan.FromSeconds(2);
     // A run asked for by hand returns the current result instead of copying and checking the whole library again when
