@@ -120,18 +120,28 @@ public sealed partial class LibraryStore
     {
         var folder = paths.Resolve(relative);
         if (!Directory.Exists(folder)) return;
-        // Every file, with its extension matched ignoring case as Discover does (*.md alone misses B.MD on Linux).
-        foreach (var file in Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories))
+        foreach (var file in NoteFiles(folder))
         {
-            if (!Path.GetExtension(file).Equals(".md", StringComparison.OrdinalIgnoreCase)) continue;
             var path = Path.GetRelativePath(paths.Root, file).Replace('\\', '/');
-            if (path.Split('/').Any(segment => segment.StartsWith('.'))) continue; // hidden: never part of the library
             var inside = path[relative.Length..];
             Guid? id;
             try { id = NoteDocument.Parse(ReadFile(path), path, allowMissingId: true).Id; }
             catch (InvalidDataException) { id = null; }
             if (id is not { } found || !holds.TryGetValue(found, out var expected) || (placement && !string.Equals(expected, inside, PathComparison)))
                 throw new InvalidDataException($"The files hold a note at {path} that the database doesn't have there; the folder was left alone.");
+        }
+    }
+
+    // The note files under a folder as the library sees them: extensions matched ignoring case as Discover does (*.md
+    // alone misses B.MD on Linux), hidden entries never part of it and never entered, and links never followed, so a
+    // link loop can't trap the walk.
+    private static IEnumerable<string> NoteFiles(string directory)
+    {
+        foreach (var entry in new DirectoryInfo(directory).EnumerateFileSystemInfos())
+        {
+            if (entry.Name.StartsWith('.') || entry.LinkTarget is not null) continue;
+            if (entry is DirectoryInfo folder) { foreach (var file in NoteFiles(folder.FullName)) yield return file; }
+            else if (entry.Extension.Equals(".md", StringComparison.OrdinalIgnoreCase)) yield return entry.FullName;
         }
     }
 

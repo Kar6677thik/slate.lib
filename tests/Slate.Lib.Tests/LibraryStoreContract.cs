@@ -570,6 +570,15 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
         Assert.True(File.Exists(OnDisk("Crate/C.MD")));
         Assert.True(store.ContainsNote(upper.Id));
 
+        // Hidden folders and links aren't followed, so a link loop doesn't trap the check (where links can be made).
+        store.CreateFolder(new("", "Looped"));
+        Directory.CreateDirectory(OnDisk("Looped/.cache"));
+        try { Directory.CreateSymbolicLink(OnDisk("Looped/.cache/loop"), OnDisk("Looped")); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+        store.Delete(new("Looped", true));
+        Assert.Equal(2, store.ExportFailures);
+        Assert.False(Directory.Exists(OnDisk("Looped")));
+
         // Two notes whose files swapped places aren't moved with their folder as if each were the other.
         store.CreateFolder(new("", "Pair"));
         store.CreateNote(new("Pair", "a"));
