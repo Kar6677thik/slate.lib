@@ -196,6 +196,7 @@ export function WorkspaceProvider({
       view === "inbox" ||
         view === "recent" ||
         view === "notifications" ||
+        view === "shared" ||
         view === "search" ||
         view === "recovery" ||
         view === "rediscover" ||

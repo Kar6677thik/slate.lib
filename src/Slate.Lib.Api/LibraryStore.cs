@@ -21,6 +21,14 @@ public sealed partial class LibraryStore
     public Guid LibraryId { get; }
     public int NoteCount { get { lock (gate) return notes.Count; } }
 
+    /// <summary>
+    /// Raised under the writer lock whenever folders may have moved: with the old path after a folder is renamed, moved or
+    /// deleted, and with null after the library is reread from disk (a sync, a bulk operation, a refresh). Whatever remembers
+    /// folder paths, such as folder share links, drops the ones that no longer lead to the same folder, before any later
+    /// change can make a new folder at that path.
+    /// </summary>
+    public event Action<string?>? FoldersChanged;
+
     public string LibraryVersion => processVersion + ":" + Interlocked.Read(ref mutationVersion);
 
     public LibraryStore(LibraryPaths paths) : this(paths, null, null, null, null) { }
@@ -172,6 +180,35 @@ public sealed partial class LibraryStore
         return parsed;
     }
 
+    /// <summary>Whether a folder (not the library root) exists. Throws ArgumentException for an invalid path.</summary>
+    public bool FolderExists(string relative)
+    {
+        lock (gate) return Directory.Exists(paths.Resolve(relative));
+    }
+
+    /// <summary>How library paths compare on this disk: without regard to case on Windows, exactly elsewhere.</summary>
+    public static StringComparison PathComparison => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+    /// <summary>
+    /// The notes directly in a folder, or anywhere under it with <paramref name="includeSubfolders"/>, ordered by path.
+    /// Folder paths compare the way the disk does, so a folder that differs only in case is a different folder.
+    /// </summary>
+    public IReadOnlyList<LibraryEntry> NotesIn(string folder, bool includeSubfolders)
+    {
+        lock (gate)
+        {
+            var prefix = folder + "/";
+            var found = new List<LibraryEntry>();
+            foreach (var (id, relative) in notes)
+            {
+                if (!relative.StartsWith(prefix, PathComparison)) continue;
+                if (!includeSubfolders && relative.IndexOf('/', prefix.Length) >= 0) continue;
+                found.Add(new(Path.GetFileName(relative), relative, false, id, Load(relative).Title));
+            }
+            return [.. found.OrderBy(entry => entry.Path, StringComparer.OrdinalIgnoreCase)];
+        }
+    }
+
     public IReadOnlyList<LibraryNote> AllNotes()
     {
         lock (gate) return notes.Keys.Select(Read).ToArray();
@@ -218,6 +255,18 @@ public sealed partial class LibraryStore
         if (links is not null) try { links.Upsert(note); search?.UpdateBacklinks(links.WithBacklinks()); } catch { ReconcileLinks(); }
         git?.MarkPending();
         Interlocked.Increment(ref mutationVersion);
+    }
+
+    // A move, rename or delete of a folder closes its links before anything on disk changes, and stops there if they can't
+    // be closed: the folder stays put rather than leaving a link that a new folder at the old path would reopen. A reread
+    // (a sync, say) can't be stopped, so it carries on: the shared-link reads still refuse a folder that is gone, and close
+    // its links when they can.
+    private void FolderGone(string relative) => FoldersChanged?.Invoke(relative);
+
+    private void FoldersMayHaveChanged()
+    {
+        try { FoldersChanged?.Invoke(null); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or JsonException) { }
     }
 
     private void StructuralChange()

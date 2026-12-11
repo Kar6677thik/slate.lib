@@ -584,6 +584,16 @@ export class SlateApi {
   revokeShare(noteId: string, shareId: string) {
     return this.request<void>(`v1/notes/${noteId}/shares/${shareId}`, { method: "DELETE" });
   }
+  folderShares(folder: string, signal?: AbortSignal) {
+    return this.request<NoteShare[]>(`v1/folder-shares?folder=${encodeURIComponent(folder)}`, {}, signal);
+  }
+  createFolderShare(request: { folder: string; includeSubfolders: boolean; expiresInDays: number | null; label: string | null }) {
+    return this.post<CreatedNoteShare>("v1/folder-shares", request);
+  }
+  /** Stops any link, to a note or a folder. */
+  revokeAnyShare(shareId: string) {
+    return this.request<void>(`v1/shares/${shareId}`, { method: "DELETE" });
+  }
   async upload(file: File, id = crypto.randomUUID()) {
     const hash = Array.from(
       new Uint8Array(

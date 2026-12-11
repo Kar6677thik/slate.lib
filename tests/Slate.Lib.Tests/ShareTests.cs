@@ -14,6 +14,56 @@ namespace Slate.Lib.Tests;
 
 public sealed class NoteShareStoreTests
 {
+    // The share record as the build before folder links read it: a note id that is never null.
+    private sealed record V1Stored(Guid Id, Guid NoteId, string? Label, string TokenHash, DateTimeOffset CreatedAt, DateTimeOffset? ExpiresAt,
+        DateTimeOffset? RevokedAt, int Opens, DateTimeOffset? LastOpenedAt);
+    private sealed record V1Document(int SchemaVersion, IReadOnlyList<V1Stored> Shares);
+
+    [Fact]
+    public void AFolderLinkThatCouldNotBeClosedOnDiskStaysClosed()
+    {
+        using var fixture = new TestLibrary();
+        var file = Path.Combine(fixture.DerivedRoot, "shares.json");
+        var store = new NoteShareStore(file);
+        var (_, token) = store.CreateForFolder("Science", new("Science", false, null, null));
+
+        // The share file can't be written while the folder disappears (a directory sits where its temporary file goes).
+        Directory.CreateDirectory(file + ".tmp");
+        var failure = Assert.ThrowsAny<Exception>(() => store.CloseFolders(null, _ => false));
+        Assert.True(failure is IOException or UnauthorizedAccessException, failure.GetType().Name);
+        Assert.Null(store.Open(token, count: false));
+        Assert.Empty(store.ListFolder("Science"));
+
+        // While the closure isn't written down, the next sweep (as before any folder move) refuses rather than reporting nothing to do.
+        Assert.ThrowsAny<Exception>(() => store.CloseFolders("Elsewhere", _ => true));
+
+        // A restart before anything is written (the folder back at its old path by then) still finds the link closed.
+        var restarted = new NoteShareStore(file);
+        Assert.ThrowsAny<Exception>(() => restarted.CloseFolders(null, _ => true)); // Still can't write it down, so still refusing.
+        Assert.Null(restarted.Open(token, count: false));
+
+        // Once writes work again, the closure is written into the share file itself.
+        Directory.Delete(file + ".tmp");
+        restarted.Create(fixture.NoteId, new(null, null));
+        Assert.False(File.Exists(file + ".closing"));
+        Assert.Null(new NoteShareStore(file).Open(token, count: false));
+    }
+
+    [Fact]
+    public void TheOlderBuildStillReadsTheFileWithFolderLinksInIt()
+    {
+        using var fixture = new TestLibrary();
+        var file = Path.Combine(fixture.DerivedRoot, "shares.json");
+        var store = new NoteShareStore(file);
+        var (note, _) = store.Create(fixture.NoteId, new(null, null));
+        var (folder, _) = store.CreateForFolder("Science", new("Science", false, null, null));
+
+        var old = JsonSerializer.Deserialize<V1Document>(File.ReadAllText(file), new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        Assert.Equal(fixture.NoteId, old.Shares.Single(s => s.Id == note.Id).NoteId);
+        Assert.Equal(Guid.Empty, old.Shares.Single(s => s.Id == folder.Id).NoteId); // Opens nothing there.
+        Assert.Null(Assert.Single(store.ListFolder("Science")).NoteId);
+    }
+
     [Fact]
     public void KeepsOnlyTheTokensHashAndOpensUntilRevoked()
     {
@@ -53,6 +103,28 @@ public sealed class NoteShareStoreTests
         Assert.Throws<ArgumentException>(() => store.Create(fixture.NoteId, new(null, new string('x', 81))));
         for (var i = 0; i < NoteShareStore.MaxActivePerNote; i++) store.Create(fixture.NoteId, new(null, null));
         Assert.Throws<LibraryConflictException>(() => store.Create(fixture.NoteId, new(null, null)));
+    }
+
+    [Fact]
+    public void FolderLinksAreCountedAndRevokedOnTheirOwn()
+    {
+        using var fixture = new TestLibrary();
+        var store = new NoteShareStore(Path.Combine(fixture.DerivedRoot, "shares.json"));
+        var (folderShare, token) = store.CreateForFolder("Science", new("Science", true, 7, "Class"));
+        store.Create(fixture.NoteId, new(null, null));
+
+        Assert.Equal("Science", folderShare.Folder);
+        Assert.True(folderShare.IncludeSubfolders);
+        Assert.Null(folderShare.NoteId);
+        Assert.Equal(folderShare.Id, Assert.Single(store.ListFolder("science")).Id); // Paths match without regard to case.
+        Assert.Single(store.List(fixture.NoteId));
+        Assert.Equal("Science", store.Open(token, count: false)!.Folder);
+
+        for (var i = 1; i < NoteShareStore.MaxActivePerFolder; i++) store.CreateForFolder("Science", new("Science", false, null, null));
+        Assert.Throws<LibraryConflictException>(() => store.CreateForFolder("Science", new("Science", false, null, null)));
+        Assert.False(store.Revoke(fixture.NoteId, folderShare.Id)); // Not a link on that note.
+        Assert.True(store.Revoke(folderShare.Id));
+        Assert.Null(store.Open(token, count: false));
     }
 }
 
@@ -169,5 +241,168 @@ public sealed class NoteShareApiTests
         Assert.Equal(200, (await OnShareListener(factory, $"/v1/shared/{token}", method: "HEAD")).Response.StatusCode);
         // Pictures do not count as visits.
         Assert.Equal(0, factory.Services.GetRequiredService<NoteShareStore>().List(sharedId)[0].Opens);
+    }
+
+    [Fact]
+    public async Task AFolderLinkOpensTheFoldersNotesAsTheyAreNow()
+    {
+        using var fixture = new TestLibrary();
+        var device = new DeviceTokens(fixture.DeviceFile).Create("test");
+        using var factory = new Factory(fixture);
+        var library = factory.Services.GetRequiredService<LibraryStore>();
+        var assets = factory.Services.GetRequiredService<AssetStore>();
+        var picture = await assets.UploadAsync(Guid.NewGuid(), "diagram.png", "image/png", new MemoryStream(Png), Png.Length, null, CancellationToken.None);
+        Guid top = Guid.NewGuid(), second = Guid.NewGuid(), outside = Guid.NewGuid();
+        fixture.Write("Science/Top.md", $"---\nid: {top}\n---\n# Top\n\nSee [[Second]], [[A real note]] and [[Private]].\n\n{AssetReferences.ForNote("Science/Top.md", picture)}\n");
+        fixture.Write("Science/Second.md", $"---\nid: {second}\n---\n# Second\n\nPlain.\n");
+        fixture.Write("Other/Private.md", $"---\nid: {outside}\n---\n# Private\n\nNot shared.\n");
+        library.Refresh();
+
+        using var http = factory.CreateClient();
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", device);
+        Assert.Equal(HttpStatusCode.NotFound, (await http.PostAsJsonAsync("/v1/folder-shares", new CreateFolderShareRequest("Nowhere", false, null, null))).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsJsonAsync("/v1/folder-shares", new CreateFolderShareRequest("../Science", false, null, null))).StatusCode);
+        var response = await http.PostAsJsonAsync("/v1/folder-shares", new CreateFolderShareRequest("Science", false, 30, "Study group"));
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        var created = (await response.Content.ReadFromJsonAsync<CreatedNoteShare>())!;
+        var token = created.Url[3..];
+        Assert.Equal("Study group", Assert.Single((await http.GetFromJsonAsync<NoteShare[]>("/v1/folder-shares?folder=Science"))!).Label);
+        var listing = Assert.Single((await http.GetFromJsonAsync<NoteShareListing[]>("/v1/shares"))!);
+        Assert.Equal(("Science", "Science"), (listing.Title, listing.Path));
+
+        // The folder page lists only the notes directly in the folder; the subfolder stays closed.
+        var index = await Json(await OnShareListener(factory, "/v1/shared/" + token));
+        Assert.Equal("folder", index.GetProperty("kind").GetString());
+        Assert.Equal("Science", index.GetProperty("title").GetString());
+        Assert.Equal(["Second", "Top"], index.GetProperty("notes").EnumerateArray().Select(n => n.GetProperty("title").GetString()!).Order().ToArray());
+        Assert.Equal(404, (await OnShareListener(factory, $"/v1/shared/{token}/notes/{fixture.NoteId}")).Response.StatusCode);
+        Assert.Equal(404, (await OnShareListener(factory, $"/v1/shared/{token}/notes/{outside}")).Response.StatusCode);
+
+        // A note's links to the folder's other notes come with the ids the reader can open; links out of it don't.
+        var read = await OnShareListener(factory, $"/v1/shared/{token}/notes/{top}");
+        Assert.Equal(200, read.Response.StatusCode);
+        Assert.Equal(NoteShareEndpoints.NoIndex, read.Response.Headers["X-Robots-Tag"].ToString());
+        var view = await Json(read);
+        Assert.DoesNotContain("id:", view.GetProperty("markdown").GetString());
+        Assert.Equal("Science", view.GetProperty("folder").GetProperty("title").GetString());
+        var link = Assert.Single(view.GetProperty("links").EnumerateArray());
+        Assert.Equal(second, link.GetProperty("noteId").GetGuid());
+
+        // Attachments load through the note that embeds them, never through the folder's own address.
+        Assert.Equal(200, (await OnShareListener(factory, $"/v1/shared/{token}/notes/{top}/assets/{picture.Id}")).Response.StatusCode);
+        Assert.Equal(404, (await OnShareListener(factory, $"/v1/shared/{token}/notes/{second}/assets/{picture.Id}")).Response.StatusCode);
+        Assert.Equal(404, (await OnShareListener(factory, $"/v1/shared/{token}/assets/{picture.Id}")).Response.StatusCode);
+
+        // Membership is read live: a note added later appears, a note moved out closes.
+        Guid later = Guid.NewGuid();
+        fixture.Write("Science/Later.md", $"---\nid: {later}\n---\n# Later\n");
+        File.Move(Path.Combine(fixture.Root, "Science", "Second.md"), Path.Combine(fixture.Root, "Other", "Second.md"));
+        library.Refresh();
+        index = await Json(await OnShareListener(factory, "/v1/shared/" + token));
+        Assert.Equal(["Later", "Top"], index.GetProperty("notes").EnumerateArray().Select(n => n.GetProperty("title").GetString()!).Order().ToArray());
+        Assert.Equal(404, (await OnShareListener(factory, $"/v1/shared/{token}/notes/{second}")).Response.StatusCode);
+        Assert.Equal(2, (await http.GetFromJsonAsync<NoteShare[]>("/v1/folder-shares?folder=Science"))![0].Opens);
+
+        Assert.Equal(HttpStatusCode.NoContent, (await http.DeleteAsync($"/v1/shares/{created.Share.Id}")).StatusCode);
+        Assert.Equal(404, (await OnShareListener(factory, "/v1/shared/" + token)).Response.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await http.DeleteAsync($"/v1/shares/{created.Share.Id}")).StatusCode);
+    }
+
+    [Fact]
+    public async Task AFolderLinkWithSubfoldersOpensThemToo()
+    {
+        using var fixture = new TestLibrary();
+        using var factory = new Factory(fixture);
+        var (_, token) = factory.Services.GetRequiredService<NoteShareStore>().CreateForFolder("Science", new("Science", true, null, null));
+
+        var index = await Json(await OnShareListener(factory, "/v1/shared/" + token));
+        var note = Assert.Single(index.GetProperty("notes").EnumerateArray());
+        Assert.Equal(fixture.NoteId, note.GetProperty("id").GetGuid());
+        Assert.Equal("Databases", note.GetProperty("folder").GetString()); // Relative to the shared folder only.
+        Assert.Equal(200, (await OnShareListener(factory, $"/v1/shared/{token}/notes/{fixture.NoteId}")).Response.StatusCode);
+
+        // Renaming the folder away closes the link rather than following it.
+        Directory.Move(Path.Combine(fixture.Root, "Science"), Path.Combine(fixture.Root, "Physics"));
+        factory.Services.GetRequiredService<LibraryStore>().Refresh();
+        Assert.Equal(404, (await OnShareListener(factory, "/v1/shared/" + token)).Response.StatusCode);
+        Assert.Equal(404, (await OnShareListener(factory, $"/v1/shared/{token}/notes/{fixture.NoteId}")).Response.StatusCode);
+
+        // And for good: moving it back does not reopen the link.
+        Directory.Move(Path.Combine(fixture.Root, "Physics"), Path.Combine(fixture.Root, "Science"));
+        factory.Services.GetRequiredService<LibraryStore>().Refresh();
+        Assert.Equal(404, (await OnShareListener(factory, "/v1/shared/" + token)).Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task AFolderLinkClosesForGoodWhenItsFolderIsRenamedMovedOrDeleted()
+    {
+        using var fixture = new TestLibrary();
+        using var factory = new Factory(fixture);
+        var library = factory.Services.GetRequiredService<LibraryStore>();
+        var shares = factory.Services.GetRequiredService<NoteShareStore>();
+        fixture.Write("Other/Kept.md", $"---\nid: {Guid.NewGuid()}\n---\n# Kept\n");
+        fixture.Write("Drafts/Draft.md", $"---\nid: {Guid.NewGuid()}\n---\n# Draft\n");
+        library.Refresh();
+        var (_, science) = shares.CreateForFolder("Science", new("Science", true, null, null));
+        var (_, databases) = shares.CreateForFolder("Science/Databases", new("Science/Databases", false, null, null));
+        var (_, other) = shares.CreateForFolder("Other", new("Other", false, null, null));
+        var (_, drafts) = shares.CreateForFolder("Drafts", new("Drafts", false, null, null));
+
+        // A rename or move the library refuses changes nothing, links included.
+        Assert.Throws<LibraryConflictException>(() => library.Rename(new("Science", "Other")));
+        Directory.CreateDirectory(Path.Combine(fixture.Root, "Other", "Drafts"));
+        Assert.Throws<LibraryConflictException>(() => library.Move(new("Drafts", "Other")));
+        Directory.Delete(Path.Combine(fixture.Root, "Other", "Drafts"));
+        Assert.Equal(4, shares.ListAll().Count);
+
+        // Renaming a folder closes its links and the links to folders under it, so a new folder at the old path stays private.
+        library.Rename(new("Science", "Physics"));
+        library.CreateFolder(new("", "Science"));
+        library.CreateFolder(new("Science", "Databases"));
+        Guid secret = Guid.NewGuid();
+        fixture.Write("Science/Databases/Private.md", $"---\nid: {secret}\n---\n# Private\n");
+        library.Refresh();
+        foreach (var token in new[] { science, databases })
+        {
+            Assert.Equal(404, (await OnShareListener(factory, "/v1/shared/" + token)).Response.StatusCode);
+            Assert.Equal(404, (await OnShareListener(factory, $"/v1/shared/{token}/notes/{secret}")).Response.StatusCode);
+        }
+        Assert.Equal(200, (await OnShareListener(factory, "/v1/shared/" + other)).Response.StatusCode);
+
+        // Moving and deleting do the same.
+        library.Move(new("Other", "Physics"));
+        library.CreateFolder(new("", "Other"));
+        Assert.Equal(404, (await OnShareListener(factory, "/v1/shared/" + other)).Response.StatusCode);
+        library.Delete(new("Drafts", true));
+        library.CreateFolder(new("", "Drafts"));
+        Assert.Equal(404, (await OnShareListener(factory, "/v1/shared/" + drafts)).Response.StatusCode);
+        Assert.DoesNotContain(shares.ListAll(), share => share.Folder is not null);
+
+        // If the links can't be closed, the folder stays where it is. (Kept on its own folder, after the checks above, so
+        // those run against links that were still open.)
+        library.CreateFolder(new("", "Kept"));
+        Action<string?> broken = _ => throw new IOException("The share file can't be written.");
+        library.FoldersChanged += broken;
+        Assert.Throws<IOException>(() => library.Rename(new("Kept", "Moved")));
+        Assert.Throws<IOException>(() => library.Move(new("Kept", "Physics")));
+        Assert.Throws<IOException>(() => library.Delete(new("Kept", true)));
+        library.FoldersChanged -= broken;
+        Assert.True(library.FolderExists("Kept"));
+        Assert.False(library.FolderExists("Moved") || library.FolderExists("Physics/Kept"));
+    }
+
+    [Fact]
+    public void AFolderThatDiffersOnlyInCaseIsADifferentFolderWhereTheDiskSaysSo()
+    {
+        using var fixture = new TestLibrary();
+        var share = new NoteShare(Guid.NewGuid(), null, null, DateTimeOffset.UtcNow, null, 0, null, "Inbox");
+        Assert.True(NoteShareEndpoints.InFolder(share, "Inbox/Note.md"));
+        Assert.Equal(OperatingSystem.IsWindows(), NoteShareEndpoints.InFolder(share, "inbox/Note.md"));
+
+        // A capture never makes an inbox beside an Inbox that differs only in case.
+        Directory.CreateDirectory(Path.Combine(fixture.Root, "Inbox"));
+        var library = new LibraryStore(new LibraryPaths(fixture.Root));
+        if (OperatingSystem.IsWindows()) library.Capture(new(Guid.NewGuid(), "A thought")); // Same folder here.
+        else Assert.Throws<LibraryConflictException>(() => library.Capture(new(Guid.NewGuid(), "A thought")));
     }
 }

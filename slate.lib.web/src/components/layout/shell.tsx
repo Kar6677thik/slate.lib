@@ -27,6 +27,7 @@ import {
   HeartPulse,
   CircleHelp,
   Bell,
+  Share2,
 } from "lucide-react";
 import { useUnreadNotifications } from "@/components/notifications/notifications-page";
 import {
@@ -57,6 +58,7 @@ export type Destination =
   | "inbox"
   | "recent"
   | "notifications"
+  | "shared"
   | "favorites"
   | "recovery"
   | "rediscover"
@@ -86,6 +88,8 @@ const coreDestinations = [
   ["recent", Clock3, "Recent"],
   ["notifications", Bell, "Notifications"],
 ] as const;
+/** Sidebar-only destinations: on phones they're in the Command Center instead of the bottom bar. */
+const libraryDestinations = [["shared", Share2, "Shared"]] as const;
 const aiDestinations = [
   ["project-brain", BrainCircuit, "Project Brain"],
   ["evolution", History, "Evolution"],
@@ -296,7 +300,7 @@ export function Shell({
         {desktop && !left && (
           <nav className="activity-rail" aria-label="Workspace destinations">
             <div className="activity-main">
-              {coreDestinations.map(([key, Icon, label]) => (
+              {[...coreDestinations, ...libraryDestinations].map(([key, Icon, label]) => (
                 <IconButton
                   key={key}
                   label={navLabel(key, label)}
@@ -347,7 +351,7 @@ export function Shell({
                       <span>Slate</span>
                     </div>
                     <div className="sidebar-nav-group">
-                      {coreDestinations.map(([key, Icon, label]) => (
+                      {[...coreDestinations, ...libraryDestinations].map(([key, Icon, label]) => (
                         <button
                           key={key}
                           type="button"

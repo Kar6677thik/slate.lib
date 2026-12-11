@@ -2,7 +2,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy, Link2 } from "lucide-react";
-import type { CreatedNoteShare, Note, NoteShare } from "@/lib/api/contracts";
+import type { CreatedNoteShare, NoteShare } from "@/lib/api/contracts";
 import { useApi } from "@/lib/auth/context";
 import { ApiError } from "@/lib/api/client";
 import { Button } from "@/components/ui/button";
@@ -26,21 +26,36 @@ export function shareSummary(share: NoteShare) {
   return `${opened} · ${share.expiresAt ? `expires ${when(share.expiresAt)}` : "no expiry"}`;
 }
 
-export function ShareDialog({ note, onClose }: { note: Pick<Note, "id" | "title">; onClose: () => void }) {
+/** What a link opens: one note, or one folder whose notes are read each time someone opens it. */
+export type ShareTarget =
+  | { kind: "note"; id: string; title: string }
+  | { kind: "folder"; path: string; name: string };
+
+export function ShareDialog({ target, onClose }: { target: ShareTarget; onClose: () => void }) {
   const api = useApi();
   const client = useQueryClient();
-  const key = ["note-shares", note.id];
+  const folder = target.kind === "folder";
+  const key = folder ? ["folder-shares", target.path.toLowerCase()] : ["note-shares", target.id];
   const [days, setDays] = useState<number | null>(null);
   const [label, setLabel] = useState("");
+  const [subfolders, setSubfolders] = useState(false);
   const [created, setCreated] = useState<CreatedNoteShare | null>(null);
   const [copied, setCopied] = useState(false);
-  const shares = useQuery({ queryKey: key, queryFn: ({ signal }) => api.shares(note.id, signal) });
+  const shares = useQuery({
+    queryKey: key,
+    queryFn: ({ signal }) => (folder ? api.folderShares(target.path, signal) : api.shares(target.id, signal)),
+  });
   const refresh = () => {
     void client.invalidateQueries({ queryKey: key });
     void client.invalidateQueries({ queryKey: ["all-shares"] });
   };
   const create = useMutation({
-    mutationFn: () => api.createShare(note.id, { expiresInDays: days, label: label.trim() || null }),
+    mutationFn: () => {
+      const request = { expiresInDays: days, label: label.trim() || null };
+      return folder
+        ? api.createFolderShare({ folder: target.path, includeSubfolders: subfolders, ...request })
+        : api.createShare(target.id, request);
+    },
     onSuccess: (result) => {
       setCreated(result);
       setCopied(false);
@@ -49,7 +64,7 @@ export function ShareDialog({ note, onClose }: { note: Pick<Note, "id" | "title"
     },
   });
   const revoke = useMutation({
-    mutationFn: (share: NoteShare) => api.revokeShare(note.id, share.id),
+    mutationFn: (share: NoteShare) => api.revokeAnyShare(share.id),
     onSuccess: (_, share) => {
       if (created?.share.id === share.id) setCreated(null);
       refresh();
@@ -73,8 +88,12 @@ export function ShareDialog({ note, onClose }: { note: Pick<Note, "id" | "title"
       onClose={() => {
         if (!create.isPending) onClose();
       }}
-      title={`Share “${note.title}”`}
-      description="People with the link get a read-only page. They can't see the rest of your library."
+      title={`Share “${folder ? target.name : target.title}”`}
+      description={
+        folder
+          ? "People with the link can read every note in this folder, including notes you add later. Nothing outside it opens. Renaming or moving the folder turns the link off."
+          : "People with the link get a read-only page. They can't see the rest of your library."
+      }
     >
       <div className="share-dialog">
         {created && (
@@ -106,6 +125,12 @@ export function ShareDialog({ note, onClose }: { note: Pick<Note, "id" | "title"
               ))}
             </select>
           </label>
+          {folder && (
+            <label className="share-checkbox">
+              <input type="checkbox" checked={subfolders} onChange={(e) => setSubfolders(e.target.checked)} />
+              <span>Include subfolders</span>
+            </label>
+          )}
           <label>
             <span>Who it&apos;s for (optional)</span>
             <input value={label} maxLength={80} onChange={(e) => setLabel(e.target.value)} placeholder="Reading group" />
@@ -131,14 +156,21 @@ export function ShareDialog({ note, onClose }: { note: Pick<Note, "id" | "title"
           ) : shares.error ? (
             <ErrorMessage error={shares.error} retry={() => shares.refetch()} />
           ) : shares.data.length === 0 ? (
-            <p className="muted">Nobody else can open this note.</p>
+            <p className="muted">
+              {folder
+                ? "No links to this folder. A link to a folder above it that includes subfolders can still open it."
+                : "No direct links to this note. A link to a folder it sits in can still open it."}
+            </p>
           ) : (
             <ul>
               {shares.data.map((share) => (
                 <li key={share.id}>
                   <div>
                     <strong>{share.label || "Untitled link"}</strong>
-                    <small>{shareSummary(share)}</small>
+                    <small>
+                      {share.folder && share.includeSubfolders ? "With subfolders · " : ""}
+                      {shareSummary(share)}
+                    </small>
                   </div>
                   <Button
                     variant="outline"

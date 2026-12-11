@@ -23,6 +23,7 @@ import {
   History,
   Inbox,
   Bell,
+  Share2,
   Info,
   Link,
   ListFilter,
@@ -685,6 +686,7 @@ export function useCommandRegistry() {
       ]),
       navigate("navigate.inbox", "Inbox", "inbox", Inbox, ["capture"]),
       navigate("navigate.notifications", "Notifications", "notifications", Bell, ["activity", "replies", "comments", "new pages"]),
+      navigate("navigate.shared", "Shared links", "shared", Share2, ["share", "links", "public", "stop sharing"]),
       {
         id: "inbox.triage",
         title: "Triage Inbox",
