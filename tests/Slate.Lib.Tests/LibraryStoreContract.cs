@@ -25,11 +25,15 @@ public abstract class LibraryStoreContract
     /// </summary>
     protected virtual bool CaseFollowsPlatform(TestLibrary fixture) => true;
 
+    /// <summary>True when this store can't run here (the database store without SLATE_TEST_POSTGRES); its tests then pass vacuously.</summary>
+    protected virtual bool Unavailable => false;
+
     private static string Note(Guid id, string heading, string body = "") => $"---\nid: {id}\n---\n# {heading}\n\n{body}";
 
     [Fact]
     public void ReadsANoteByIdAndByPath()
     {
+        if (Unavailable) return;
         using var fixture = new TestLibrary();
         var store = Open(fixture);
         var byId = store.Read(fixture.NoteId);
@@ -45,6 +49,7 @@ public abstract class LibraryStoreContract
     public void ARevisionIsTheHashOfIdPathAndSource()
     {
         // Clients hold revisions across restarts and across a switch of store, so every store computes the same one.
+        if (Unavailable) return;
         using var fixture = new TestLibrary();
         var store = Open(fixture);
         var note = store.Read(fixture.NoteId);
@@ -55,6 +60,7 @@ public abstract class LibraryStoreContract
     [Fact]
     public void MissingThingsAndWrongKindsFailWithTheirOwnErrors()
     {
+        if (Unavailable) return;
         using var fixture = new TestLibrary();
         var store = Open(fixture);
         Assert.Throws<FileNotFoundException>(() => store.Read(Guid.NewGuid()));
@@ -69,6 +75,7 @@ public abstract class LibraryStoreContract
     [Fact]
     public void PathsMatchCaseTheWayThePlatformDoes()
     {
+        if (Unavailable) return;
         using var fixture = new TestLibrary();
         var store = Open(fixture);
         if (!CaseFollowsPlatform(fixture)) return;
@@ -85,6 +92,7 @@ public abstract class LibraryStoreContract
     [Fact]
     public void ListingsPutFoldersFirstThenNamesIgnoringCaseAHundredAPage()
     {
+        if (Unavailable) return;
         using var fixture = new TestLibrary();
         for (var i = 0; i < 103; i++) fixture.Write($"Paging/n{i:D3}.md", Note(Guid.NewGuid(), $"Note {i}"));
         fixture.Write("Paging/B.md", Note(Guid.NewGuid(), "Capital B"));
@@ -116,6 +124,7 @@ public abstract class LibraryStoreContract
     [Fact]
     public void CreatingANoteFillsInWhatIsMissing()
     {
+        if (Unavailable) return;
         using var fixture = new TestLibrary();
         var store = Open(fixture);
         var id = Guid.NewGuid();
@@ -133,6 +142,7 @@ public abstract class LibraryStoreContract
     [Fact]
     public void NamesThatDifferOnlyInCaseAreRefused()
     {
+        if (Unavailable) return;
         using var fixture = new TestLibrary();
         var store = Open(fixture);
         Assert.Throws<LibraryConflictException>(() => store.CreateNote(new("Science/Databases", "NOTE")));
@@ -148,6 +158,7 @@ public abstract class LibraryStoreContract
     [Fact]
     public void SavingNeedsTheCurrentRevisionAndKeepsTheId()
     {
+        if (Unavailable) return;
         using var fixture = new TestLibrary();
         var store = Open(fixture);
         var note = store.Read(fixture.NoteId);
@@ -167,6 +178,7 @@ public abstract class LibraryStoreContract
     [Fact]
     public void RenamingANoteKeepsItsIdAndRemembersTheOldName()
     {
+        if (Unavailable) return;
         using var fixture = new TestLibrary();
         var store = Open(fixture);
         var before = store.Read(fixture.NoteId);
@@ -182,6 +194,7 @@ public abstract class LibraryStoreContract
     [Fact]
     public void FoldersRenameMoveAndCarryTheirNotes()
     {
+        if (Unavailable) return;
         using var fixture = new TestLibrary();
         var store = Open(fixture);
         Assert.Equal(new LibraryMutation("Science/Data", true), store.Rename(new("Science/Databases", "Data")));
@@ -197,6 +210,7 @@ public abstract class LibraryStoreContract
     [Fact]
     public void CopiesGetTheNextFreeNameAndANewId()
     {
+        if (Unavailable) return;
         using var fixture = new TestLibrary();
         var store = Open(fixture);
         var first = store.Copy(new("Science/Databases/Note.md", "Science/Databases"));
@@ -219,6 +233,7 @@ public abstract class LibraryStoreContract
     [Fact]
     public void DeletingAFolderNeedsConfirmationUnlessItIsEmpty()
     {
+        if (Unavailable) return;
         using var fixture = new TestLibrary();
         var store = Open(fixture);
         Assert.Throws<LibraryConflictException>(() => store.Delete(new("Science", false)));
@@ -234,6 +249,7 @@ public abstract class LibraryStoreContract
     [Fact]
     public void ACaptureIsSavedOnceAndLandsInTheInbox()
     {
+        if (Unavailable) return;
         using var fixture = new TestLibrary();
         var store = Open(fixture);
         var capture = new CaptureNoteRequest(Guid.NewGuid(), "Remember the milk", CapturedAt: new DateTimeOffset(2026, 12, 11, 9, 0, 0, TimeSpan.Zero));
@@ -248,6 +264,7 @@ public abstract class LibraryStoreContract
     [Fact]
     public void EveryChangeMovesTheLibraryVersionOn()
     {
+        if (Unavailable) return;
         using var fixture = new TestLibrary();
         var store = Open(fixture);
         var seen = new HashSet<string> { store.LibraryVersion };
@@ -267,6 +284,7 @@ public abstract class LibraryStoreContract
     [Fact]
     public void FolderListenersHearBeforeAFolderGoes()
     {
+        if (Unavailable) return;
         using var fixture = new TestLibrary();
         var store = Open(fixture);
         // Listeners (share links closing) run before the folder goes, so they can still look at it; the store's own
@@ -290,6 +308,7 @@ public abstract class LibraryStoreContract
     [Fact]
     public void ASnapshotHoldsEveryNoteWithItsSourceAndEveryFolder()
     {
+        if (Unavailable) return;
         using var fixture = new TestLibrary();
         var store = Open(fixture);
         store.CreateNote(new("Empty", "Two"));
@@ -306,6 +325,7 @@ public abstract class LibraryStoreContract
     [Fact]
     public void ABulkMoveIsPreviewedAppliedOnceAndReportedAfterwards()
     {
+        if (Unavailable) return;
         using var fixture = new TestLibrary();
         var store = Open(fixture);
         var other = store.CreateNote(new("Science", "Other"));
@@ -330,6 +350,7 @@ public abstract class LibraryStoreContract
     [Fact]
     public void ADailyNoteIsMadeOnceADay()
     {
+        if (Unavailable) return;
         using var fixture = new TestLibrary();
         var store = Open(fixture);
         var day = store.Daily(new(new DateOnly(2026, 12, 11)));
@@ -357,4 +378,33 @@ public sealed class FileLibraryStoreContractTests : LibraryStoreContract
 
     protected override bool CaseFollowsPlatform(TestLibrary fixture) =>
         Directory.Exists(Path.Combine(fixture.Root, "science")) == (LibraryStore.PathComparison == StringComparison.OrdinalIgnoreCase);
+}
+
+/// <summary>
+/// The contract, against the database store: each test's library is copied into a fresh database, and reads come from
+/// there. Changes still go through the file store for now, and the copy catches up after each one. Needs
+/// SLATE_TEST_POSTGRES, like <see cref="DatabaseTests"/>.
+/// </summary>
+public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, IDisposable
+{
+    private readonly List<TestDatabase> databases = [];
+
+    protected override bool Unavailable => TestDatabase.Server is null;
+
+    protected override ILibraryStore Open(TestLibrary fixture)
+    {
+        var db = TestDatabase.CreateAsync().GetAwaiter().GetResult();
+        databases.Add(db);
+        Slate.Lib.Api.Database.DatabaseMigrator.MigrateAsync(db.Source).GetAwaiter().GetResult();
+        var paths = new LibraryPaths(fixture.Root);
+        var files = new LibraryStore(paths);
+        void Copy() => Slate.Lib.Api.Database.LibraryMirror.SyncAsync(db.Source, files.Snapshot(), []).GetAwaiter().GetResult();
+        Copy();
+        return new Slate.Lib.Api.Database.DatabaseLibraryStore(db.Source, paths, files, Copy);
+    }
+
+    public void Dispose()
+    {
+        foreach (var db in databases) db.DisposeAsync().AsTask().GetAwaiter().GetResult();
+    }
 }

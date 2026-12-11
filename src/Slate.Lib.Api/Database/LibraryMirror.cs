@@ -13,8 +13,10 @@ public sealed record MirrorRun(int Inserted, int Updated, int Deleted, int Folde
 public sealed record MirrorDifference(string Kind, string What, string Where);
 
 /// <summary>The result of reading the database copy back and comparing it with the library it was copied from.</summary>
+/// <c>Reads</c> counts the reads compared through the database store (phase 3): each note by id and by path, and every
+/// page of every folder, each against the file store's answer.
 public sealed record MirrorComparison(DateTimeOffset CheckedAt, int Items, int Folders, int Listings, int Missing, int Extra, int Different,
-    IReadOnlyList<MirrorDifference> Examples)
+    IReadOnlyList<MirrorDifference> Examples, int Reads = 0)
 {
     public bool Matches => Missing == 0 && Extra == 0 && Different == 0;
 }
@@ -37,7 +39,7 @@ public static class LibraryMirror
 {
     // Distinct from the migration lock. Only one mirror run writes at a time, across every API process.
     private const long LockKey = 0x534C_4154_4502;
-    private const int MaxExamples = 20;
+    internal const int MaxExamples = 20;
 
     public static async Task<MirrorRun> SyncAsync(NpgsqlDataSource source, LibrarySnapshot snapshot, IReadOnlyList<AssetMetadata> assets, CancellationToken cancellationToken = default)
     {
@@ -251,6 +253,49 @@ public static class LibraryMirror
     /// A folder's subfolders, then its items, each by name without regard to case: the listing the database will serve
     /// after cutover, in the order the library's own listing (and its pages) use.
     /// </summary>
+    /// <summary>
+    /// Reads the library through <paramref name="database"/> the way the API will after the cutover and compares each answer
+    /// with <paramref name="files"/>'s: every note by id and by path, and every page of every folder. Returns how many
+    /// reads were compared and the ones that differed.
+    /// </summary>
+    public static (int Reads, IReadOnlyList<MirrorDifference> Differences) CompareReads(ILibraryStore files, ILibraryStore database, LibrarySnapshot snapshot)
+    {
+        var differences = new List<MirrorDifference>();
+        var reads = 0;
+        void Check<T>(string what, string where, Func<ILibraryStore, T> read, Func<T, T, bool> same)
+        {
+            reads++;
+            T expected;
+            try { expected = read(files); }
+            catch (Exception exception) when (exception is IOException or InvalidDataException or ArgumentException) { return; } // the files can't answer; the copy check reports that
+            try
+            {
+                if (!same(expected, read(database))) differences.Add(new("different", "read: " + what, where));
+            }
+            catch (Exception exception) when (exception is IOException or InvalidDataException or ArgumentException)
+            {
+                differences.Add(new("different", $"read: {what} ({exception.GetType().Name})", where));
+            }
+        }
+        foreach (var note in snapshot.Notes.Where(n => !HasNul(n)))
+        {
+            Check("note", note.Path, store => store.Read(note.Id), (a, b) => a == b);
+            Check("note by path", note.Path, store => store.ReadPath(note.Path), (a, b) => a == b);
+        }
+        foreach (var folder in snapshot.Folders.Prepend(""))
+            for (int? page = 0; page is { } current;)
+            {
+                FolderPage? expected = null;
+                Check("listing page " + current, Where(folder), store => store.List(folder, current), (a, b) =>
+                {
+                    expected = a;
+                    return a.Path == b.Path && a.NextPage == b.NextPage && a.Entries.SequenceEqual(b.Entries);
+                });
+                page = expected?.NextPage;
+            }
+        return (reads, differences);
+    }
+
     public static async Task<IReadOnlyList<MirrorEntry>> ListFolderAsync(NpgsqlDataSource source, string folder, CancellationToken cancellationToken = default)
     {
         await using var connection = await source.OpenConnectionAsync(cancellationToken);
@@ -326,7 +371,7 @@ public static class LibraryMirror
 /// whether they match. Off when <c>Database:Mirror</c> is false. Nothing reads from the copy yet, so a failure here never
 /// affects notes.
 /// </summary>
-public sealed class LibraryMirrorService(SlateDatabase database, ILibraryStore library, AssetStore assets, bool enabled, ILogger<LibraryMirrorService> logger) : BackgroundService
+public sealed class LibraryMirrorService(SlateDatabase database, ILibraryStore library, AssetStore assets, bool enabled, ILogger<LibraryMirrorService> logger, LibraryPaths? paths = null) : BackgroundService
 {
     private static readonly TimeSpan Poll = TimeSpan.FromSeconds(2);
     // A run asked for by hand returns the current result instead of copying and checking the whole library again when
@@ -373,6 +418,18 @@ public sealed class LibraryMirrorService(SlateDatabase database, ILibraryStore l
                 (catalog, catalogVersion) = assets.All();
                 run = await LibraryMirror.SyncAsync(source, snapshot, catalog, cancellationToken);
                 comparison = await LibraryMirror.CompareAsync(source, snapshot, catalog, folder => ListAll(folder), cancellationToken);
+                if (paths is not null)
+                {
+                    // Phase 3: read everything back through the database store as the API will, and compare with the files.
+                    var store = new DatabaseLibraryStore(source, paths, library, () => { });
+                    var (reads, differences) = LibraryMirror.CompareReads(library, store, snapshot);
+                    comparison = comparison with
+                    {
+                        Reads = reads,
+                        Different = comparison.Different + differences.Count,
+                        Examples = [.. comparison.Examples.Concat(differences).Take(LibraryMirror.MaxExamples)],
+                    };
+                }
             }
             catch (OperationCanceledException)
             {
