@@ -71,6 +71,13 @@ public static class LibraryMirror
                 throw new MirrorRefusedException($"The database counts these names as the same, though the library doesn't: {string.Join("; ", clashes)}. Rename one of each; nothing was copied.");
         }
         await Execute(connection, transaction, "insert into library (id, schema_version) values (@id, 1) on conflict (id) do nothing", cancellationToken, ("id", snapshot.LibraryId));
+        // After the cutover the database is the source, and copying the files over it would undo every write since.
+        await using (var command = new NpgsqlCommand("select store from library where id = @id", connection, transaction))
+        {
+            command.Parameters.AddWithValue("id", snapshot.LibraryId);
+            if (await command.ExecuteScalarAsync(cancellationToken) is "database")
+                throw new MirrorRefusedException("The database serves the library now, so the copy from the files is off; nothing was copied.");
+        }
 
         var stored = new Dictionary<Guid, (string Path, string Title, string Hash)>();
         await using (var command = new NpgsqlCommand("select id, path, title, encode(sha256(convert_to(body, 'UTF8')), 'hex') from items where kind = 'note'", connection, transaction))
@@ -95,12 +102,16 @@ public static class LibraryMirror
         {
             var (frontMatter, created, modified) = Describe(note);
             long revision;
+            bool isNew;
+            // A note that comes back (recovered after a delete) keeps its earlier versions, so it carries on numbering
+            // after them instead of starting at 1 again.
             await using (var command = new NpgsqlCommand("""
-                insert into items (id, kind, path, title, body, front_matter, created_at, updated_at)
-                values (@id, 'note', @path, @title, @body, @front_matter::jsonb, @created, @updated)
+                insert into items (id, kind, path, title, body, front_matter, created_at, updated_at, revision)
+                values (@id, 'note', @path, @title, @body, @front_matter::jsonb, @created, @updated,
+                    coalesce((select max(revision) from item_versions where item_id = @id), 0) + 1)
                 on conflict (id) do update set path = excluded.path, title = excluded.title, body = excluded.body,
                     front_matter = excluded.front_matter, revision = items.revision + 1, updated_at = now()
-                returning revision
+                returning revision, xmax = 0
                 """, connection, transaction))
             {
                 command.Parameters.AddWithValue("id", note.Id);
@@ -110,9 +121,11 @@ public static class LibraryMirror
                 command.Parameters.AddWithValue("front_matter", frontMatter);
                 command.Parameters.AddWithValue("created", created);
                 command.Parameters.AddWithValue("updated", modified);
-                revision = (long)(await command.ExecuteScalarAsync(cancellationToken))!;
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                await reader.ReadAsync(cancellationToken);
+                (revision, isNew) = (reader.GetInt64(0), reader.GetBoolean(1));
             }
-            if (revision == 1) inserted++; else updated++;
+            if (isNew) inserted++; else updated++;
             await Execute(connection, transaction, """
                 insert into item_versions (item_id, revision, path, title, body, front_matter, saved_by)
                 values (@id, @revision, @path, @title, @body, @front_matter::jsonb, 'mirror')

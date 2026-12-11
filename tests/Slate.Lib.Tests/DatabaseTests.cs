@@ -42,6 +42,15 @@ public sealed class TestDatabase : IAsyncDisposable
         return value is null or DBNull ? default : (T)value;
     }
 
+    public async Task<IReadOnlyList<T>> ListAsync<T>(string sql)
+    {
+        await using var command = Source.CreateCommand(sql);
+        await using var reader = await command.ExecuteReaderAsync();
+        var values = new List<T>();
+        while (await reader.ReadAsync()) values.Add(reader.GetFieldValue<T>(0));
+        return values;
+    }
+
     public async Task ExecuteAsync(string sql)
     {
         await using var command = Source.CreateCommand(sql);
@@ -134,9 +143,11 @@ public sealed class DatabaseTests
         await Assert.ThrowsAsync<PostgresException>(() => db.ExecuteAsync("insert into items (id, kind, path, title) values (gen_random_uuid(), 'note', '/rooted.md', 'Bad')"));
         await Assert.ThrowsAsync<PostgresException>(() => db.ExecuteAsync("insert into items (id, kind, path, title) values (gen_random_uuid(), 'poster', 'x.md', 'Bad')"));
 
+        // Deleting an item keeps its versions and comment threads (migration 0003): a deleted note can be recovered.
         await db.ExecuteAsync($"delete from items where id = '{id}'");
-        Assert.Equal(0L, await db.ScalarAsync<long>("select count(*) from item_versions"));
-        Assert.Equal(0L, await db.ScalarAsync<long>("select count(*) from comment_threads"));
+        Assert.Equal(0L, await db.ScalarAsync<long>($"select count(*) from items where id = '{id}'"));
+        Assert.Equal(1L, await db.ScalarAsync<long>("select count(*) from item_versions"));
+        Assert.Equal(1L, await db.ScalarAsync<long>("select count(*) from comment_threads"));
     }
 
     [Fact]
