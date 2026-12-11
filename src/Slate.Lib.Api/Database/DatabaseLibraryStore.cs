@@ -63,10 +63,11 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         }
 
         var onDisk = disk.Folders.ToHashSet(StringComparer.Ordinal);
+        var present = new List<string>();
         // Parents first, so each folder is made inside the one above it.
         foreach (var folder in folders.OrderBy(path => path.Count(c => c == '/')).ThenBy(path => path, StringComparer.Ordinal))
         {
-            if (onDisk.Remove(folder)) continue;
+            if (onDisk.Remove(folder)) { present.Add(folder); continue; }
             // The same folder spelled another way, where the volume ignores case, can't be put right by making it again.
             if (Directory.Exists(paths.Resolve(folder))) { failed++; continue; }
             Repair(new FileChange.AddFolder(folder));
@@ -82,6 +83,14 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
             if (moved) changes.Add(new FileChange.MoveItem(copy.Path, note.Path, note.Id));
             if (copy.Source != note.Markdown) changes.Add(new FileChange.WriteNote(note.Id, note.Path, note.Markdown));
             Repair([.. changes]);
+        }
+        // An empty folder is kept in Git only by its marker, which an export that stopped partway may not have written.
+        // Checked once the notes are back where they belong, so a folder emptied only for now isn't given one.
+        foreach (var folder in present)
+        {
+            var full = paths.Resolve(folder);
+            if (!File.Exists(Path.Combine(full, ".gitkeep")) && Directory.Exists(full) && !Directory.EnumerateFileSystemEntries(full).Any())
+                Repair(new FileChange.AddFolder(folder));
         }
         var extra = held.Values.Select(note => note.Path).Concat(onDisk).Order(StringComparer.Ordinal).ToList();
         return new ExportCheck(notes.Count + folders.Count, rewritten, failed, extra);

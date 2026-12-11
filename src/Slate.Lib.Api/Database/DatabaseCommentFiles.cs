@@ -15,14 +15,22 @@ public sealed class DatabaseCommentFiles(NpgsqlDataSource source, CommentFiles f
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private long exportFailures;
+    private readonly Lock writing = new();
+    // Notes whose comment file a change couldn't write. A note whose last thread went has no rows left to find it by, so
+    // the export check looks here too, until it has rewritten the file.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, byte> unwritten = new();
 
     /// <summary>Changes committed to the database whose comment file couldn't be written.</summary>
     public long ExportFailures => Interlocked.Read(ref exportFailures);
 
     public NoteCommentFile Load(Guid noteId)
     {
+        // Threads and their comments are read from one snapshot, so a change committing in between can't split them.
         using var connection = source.OpenConnection();
-        return Load(connection, null, noteId);
+        using var transaction = connection.BeginTransaction(System.Data.IsolationLevel.RepeatableRead);
+        var file = Load(connection, transaction, noteId);
+        transaction.Commit();
+        return file;
     }
 
     public IEnumerable<Guid> NoteIds()
@@ -37,6 +45,13 @@ public sealed class DatabaseCommentFiles(NpgsqlDataSource source, CommentFiles f
 
     public void Save(NoteCommentFile file)
     {
+        // A change and the export check's repair of the same note never interleave, so a repair read from an older
+        // database copy can't land after the change's newer file.
+        lock (writing) SaveLocked(file);
+    }
+
+    private void SaveLocked(NoteCommentFile file)
+    {
         using (var connection = source.OpenConnection())
         using (var transaction = connection.BeginTransaction())
         {
@@ -44,9 +59,10 @@ public sealed class DatabaseCommentFiles(NpgsqlDataSource source, CommentFiles f
             Replace(connection, transaction, file);
             transaction.Commit();
         }
-        try { files.Save(file); }
+        try { files.Save(file); unwritten.TryRemove(file.NoteId, out _); }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
         {
+            unwritten[file.NoteId] = 0;
             Interlocked.Increment(ref exportFailures);
         }
     }
@@ -56,6 +72,12 @@ public sealed class DatabaseCommentFiles(NpgsqlDataSource source, CommentFiles f
     {
         // Comments go with their thread (on delete cascade).
         Execute(connection, transaction, "delete from comment_threads where item_id = @id", ("id", file.NoteId));
+        Insert(connection, transaction, file);
+    }
+
+    /// <summary>Writes a file's threads and comments, in its order. The note has none in the database yet.</summary>
+    internal static void Insert(NpgsqlConnection connection, NpgsqlTransaction transaction, NoteCommentFile file)
+    {
         for (var t = 0; t < file.Threads.Count; t++)
         {
             var thread = file.Threads[t];
@@ -126,22 +148,26 @@ public sealed class DatabaseCommentFiles(NpgsqlDataSource source, CommentFiles f
         int checkedCount = 0, rewritten = 0, failed = 0;
         var extra = new List<string>();
         var ids = NoteIds().ToHashSet();
-        foreach (var id in ids)
+        foreach (var id in ids.Union(unwritten.Keys).ToList())
         {
             checkedCount++;
-            var stored = Load(id);
-            // Compared as data, not text, so a file that holds the same comments in another layout (or with times finer than
-            // the database keeps) is left as it is. One that can't be read is rewritten.
-            NoteCommentFile? onDisk;
-            try { onDisk = files.ReadRaw(id) is { } json ? NoteCommentStore.Parse(json, id) : null; }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException) { onDisk = null; }
-            if (onDisk is not null && NoteCommentStore.Same(onDisk, stored)) continue;
-            try { files.Save(stored); rewritten++; }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException) { failed++; }
+            lock (writing)
+            {
+                var stored = Load(id);
+                // Compared as data, not text, so a file that holds the same comments in another layout (or with times finer
+                // than the database keeps) is left as it is. A file that can't be read, or that names another note, is left
+                // alone and counted: it may be the only copy of comments the database never saw.
+                NoteCommentFile? onDisk;
+                try { onDisk = files.ReadRaw(id) is { } json ? NoteCommentStore.Parse(json, id) : null; }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException) { failed++; continue; }
+                if (onDisk is not null && NoteCommentStore.Same(onDisk, stored)) { unwritten.TryRemove(id, out _); continue; }
+                try { files.Save(stored); unwritten.TryRemove(id, out _); rewritten++; }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException) { failed++; }
+            }
         }
         foreach (var id in files.NoteIds())
         {
-            if (ids.Contains(id)) continue;
+            if (ids.Contains(id) || !unwritten.IsEmpty && unwritten.ContainsKey(id)) continue;
             bool holds;
             try { holds = files.Load(id).Threads.Count > 0; }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException) { holds = true; }

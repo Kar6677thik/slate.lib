@@ -122,6 +122,13 @@ public sealed class DatabaseCommentStoreContractTests : CommentStoreContract, ID
         Assert.Equal(1, storage.VerifyFiles().Rewritten);
         Assert.Contains("Kept anyway.", File.ReadAllText(file));
 
+        // A file that names another note (or can't be read) may be the only copy of someone's comments: left alone, counted.
+        var foreign = compact.Replace(fixture.NoteId.ToString("D"), Guid.NewGuid().ToString("D"));
+        File.WriteAllText(file, foreign);
+        Assert.Equal((0, 1), (storage.VerifyFiles().Rewritten, storage.VerifyFiles().Failed));
+        Assert.Equal(foreign, File.ReadAllText(file));
+        File.WriteAllText(file, compact);
+
         // A file for comments the database doesn't have is reported and left alone.
         var stray = Guid.NewGuid();
         files.Save(new(CommentLimits.SchemaVersion, stray, [new(Guid.NewGuid(), new(CommentAnchor.Page), CommentThread.Open, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, null,
@@ -130,6 +137,19 @@ public sealed class DatabaseCommentStoreContractTests : CommentStoreContract, ID
         Assert.Equal([".slate/comments/" + stray.ToString("D") + ".json"], last.Extra);
         Assert.Equal(0, last.Rewritten);
         Assert.True(File.Exists(FileOf(fixture, stray)));
+
+        // The note's last thread goes, but its file can't be written: no rows are left to find it by, and the check still
+        // empties the file.
+        File.Delete(file);
+        Directory.CreateDirectory(file);
+        var only = storage.Load(fixture.NoteId).Threads.Single();
+        comments.DeleteComment(fixture.NoteId, only.Id, only.Comments[0].Id);
+        Assert.Equal(2, storage.ExportFailures);
+        Directory.Delete(file);
+        File.WriteAllText(file, compact);
+        Assert.Equal(1, storage.VerifyFiles().Rewritten);
+        Assert.Empty(files.Load(fixture.NoteId).Threads);
+        Assert.Equal(0, storage.VerifyFiles().Rewritten);
     }
 
     [Fact]
@@ -175,6 +195,18 @@ public sealed class DatabaseCommentStoreContractTests : CommentStoreContract, ID
         Assert.True((await Compare()).Matches);
         Assert.Equal(0L, await db.ScalarAsync<long>($"select count(*) from comment_threads where item_id = '{gone}'"));
 
+        // A thread that moves from one note's file to another's (a Git import) is copied across without tripping the keys,
+        // whichever note the copy reaches first.
+        var mine = files.Load(fixture.NoteId);
+        var moving = mine.Threads[0];
+        var other = Guid.NewGuid();
+        files.Save(new(CommentLimits.SchemaVersion, other, [moving]));
+        files.Save(mine with { Threads = [.. mine.Threads.Skip(1)] });
+        await Sync(files.All());
+        var afterMove = await Compare();
+        Assert.True(afterMove.Matches, Describe(afterMove));
+        Assert.Equal(other, await db.ScalarAsync<Guid>($"select item_id from comment_threads where id = '{moving.Id}'"));
+
         // Two files sharing a thread id (one copied by hand) stop the copy before it changes anything.
         var copy = Guid.NewGuid();
         File.WriteAllText(FileOf(fixture, copy), File.ReadAllText(FileOf(fixture, fixture.NoteId)).Replace(fixture.NoteId.ToString("D"), copy.ToString("D")));
@@ -213,6 +245,11 @@ public sealed class DatabaseCommentStoreContractTests : CommentStoreContract, ID
         Assert.True(Directory.Exists(Path.Combine(fixture.Root, "Kept")));
         Assert.True(File.Exists(Path.Combine(fixture.Root, "Extra.md")));
         Assert.Equal((0, 0), (store.VerifyExport().Rewritten, store.VerifyExport().Failed));
+
+        // An empty folder without its marker (an export that stopped partway) would be lost to Git, so it gets one.
+        File.Delete(Path.Combine(fixture.Root, "Kept", ".gitkeep"));
+        Assert.Equal(1, store.VerifyExport().Rewritten);
+        Assert.True(File.Exists(Path.Combine(fixture.Root, "Kept", ".gitkeep")));
 
         // A repair that would overwrite a note the database doesn't know is refused and counted; the others still go ahead.
         File.Delete(Path.Combine(fixture.Root, "Empty", "A.md"));

@@ -179,10 +179,18 @@ public static class LibraryMirror
             if (reused.Count > 0)
                 throw new MirrorRefusedException($"More than one comment file uses these thread or comment ids: {string.Join(", ", reused)}. Remove the copies; nothing was copied.");
             await Execute(connection, transaction, "delete from comment_threads where not (item_id = any(@ids))", cancellationToken, ("ids", kept.Select(file => file.NoteId).ToArray()));
-            foreach (var file in kept)
+            var changedComments = kept.Where(file => !NoteCommentStore.Same(DatabaseCommentFiles.Load(connection, transaction, file.NoteId), file)).ToList();
+            // Every changed note's rows go before any is written back, and so does any row that uses an id one of them
+            // now holds: a thread or comment can move from one note's file to another's (a Git import), and writing the
+            // new owner first would trip the database's keys while the old owner still had it.
+            await Execute(connection, transaction, "delete from comment_threads where item_id = any(@notes) or id = any(@threads)", cancellationToken,
+                ("notes", changedComments.Select(file => file.NoteId).ToArray()),
+                ("threads", changedComments.SelectMany(file => file.Threads.Select(thread => thread.Id)).ToArray()));
+            await Execute(connection, transaction, "delete from comments where id = any(@comments)", cancellationToken,
+                ("comments", changedComments.SelectMany(file => file.Threads.SelectMany(thread => thread.Comments.Select(comment => comment.Id))).ToArray()));
+            foreach (var file in changedComments)
             {
-                if (NoteCommentStore.Same(DatabaseCommentFiles.Load(connection, transaction, file.NoteId), file)) continue;
-                DatabaseCommentFiles.Replace(connection, transaction, NoteCommentStore.Normalize(file));
+                DatabaseCommentFiles.Insert(connection, transaction, NoteCommentStore.Normalize(file));
                 commentsCopied++;
             }
         }
@@ -444,7 +452,18 @@ public sealed class LibraryMirrorService(SlateDatabase database, ILibraryStore l
     public MirrorStatus Status { get { lock (gate) return status; } }
     public bool Enabled => enabled && database.Configured;
 
-    private (string Library, long Catalog, string? Comments) Current => (library.LibraryVersion, assets.CatalogVersion, comments?.Version());
+    private (string Library, long Catalog, string? Comments) Current => (library.LibraryVersion, assets.CatalogVersion, CommentsVersion());
+
+    // Reading the comment files' version touches the disk. If that fails (the folder became a link, say), it reads as
+    // changed, so the run is tried and fails with its reason logged and a backoff, rather than the worker stopping.
+    private string? CommentsVersion()
+    {
+        try { return comments?.Version(); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException)
+        {
+            return "unreadable:" + Guid.NewGuid().ToString("N");
+        }
+    }
 
     /// <summary>
     /// Copies the library and compares the copy now, waiting for any run already under way. With <paramref name="manual"/>,
@@ -473,7 +492,7 @@ public sealed class LibraryMirrorService(SlateDatabase database, ILibraryStore l
             {
                 snapshot = library.Snapshot();
                 (catalog, catalogVersion) = assets.All();
-                commentsVersion = comments?.Version();
+                commentsVersion = CommentsVersion();
                 commentFiles = comments?.All();
                 run = await LibraryMirror.SyncAsync(source, snapshot, catalog, cancellationToken, commentFiles);
                 comparison = await LibraryMirror.CompareAsync(source, snapshot, catalog, folder => ListAll(folder), cancellationToken, commentFiles);

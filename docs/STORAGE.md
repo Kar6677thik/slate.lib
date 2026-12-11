@@ -115,7 +115,7 @@ The database store creates, saves, captures, renames, moves, copies and deletes 
 - Each repair is its own change to the files, made through the same export as any other change, so it follows the same rules: a file that holds a different note is never overwritten or moved, and a repair that can't be made is counted as failed while the rest still go ahead.
 - Nothing is deleted. A note or folder on disk that the database doesn't have is reported (`Extra`), since it may hold work the database never saw.
 - It runs under the writer lock, so no change happens halfway through it.
-- `DatabaseCommentFiles.VerifyFiles` does the same for comment files.
+- `DatabaseCommentFiles.VerifyFiles` does the same for comment files. A comment file that can't be read, or that names another note, is left alone and counted, since it may be the only copy of comments the database never saw. A note whose last thread was deleted while its file couldn't be written has no rows left, so the store remembers it until the check has emptied the file. A comment change and the check's repair of the same note never run at once.
 
 ### Comments (step 8)
 
@@ -132,6 +132,8 @@ Minor findings from review, left for later. Before step 9, a pull request merges
   - Links (symlinks) under a moving folder are refused by the delete preflight but not looked at by the move preflight.
   - A regular file at the source path of a planned folder isn't named in the refusal; the change still fails safely.
   - The folder preflight walks every entry under the folder on disk, with no cap. A folder with a very large number of non-note files would make it slow.
+- **From #35 (export check and comments):**
+  - One unreadable Markdown file makes the reread at the start of `VerifyExport` fail, so nothing is checked or repaired until it's fixed. It should record such files, leave them alone, and still repair the rest. Decide how they're reported before step 9 schedules the check.
 
 ## Migrations
 
