@@ -244,6 +244,45 @@ public sealed partial class GitSyncService
         finally { gate.Release(); }
     }
 
+    /// <summary>
+    /// The versions of Markdown files the history holds, oldest first: each commit's added or changed Markdown files, read
+    /// as that commit saved them. Past <paramref name="limit"/> versions the oldest are left out, as are files over the
+    /// note size limit. For the copy into the database (step 11 of docs/STORAGE.md). Only the log is read under the gate:
+    /// the files are read from commits, which never change.
+    /// </summary>
+    public async Task<GitFileVersions> FileVersionsAsync(int limit, CancellationToken cancellationToken = default)
+    {
+        if (!IsRepository) return new([], false);
+        string log;
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            if ((await RunAsync(["rev-parse", "--verify", "--quiet", "HEAD"], cancellationToken, allowFailure: true)).ExitCode != 0) return new([], false);
+            log = (await RunRequiredAsync(["-c", "core.quotePath=false", "log", "--no-renames", "--diff-filter=AM", "--name-only", "--format=%x1e%H%x1f%cI%x1f%an", "HEAD"],
+                cancellationToken)).StdOut;
+        }
+        finally { gate.Release(); }
+        var versions = new List<GitFileVersion>();
+        var truncated = false;
+        foreach (var record in log.Split('\x1e', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var lines = record.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            var header = lines[0].Split('\x1f');
+            if (header.Length != 3 || !DateTimeOffset.TryParse(header[1], out var at)) continue;
+            foreach (var relative in lines.Skip(1).Where(line => line.EndsWith(".md", StringComparison.OrdinalIgnoreCase)))
+            {
+                if (versions.Count >= limit) { truncated = true; break; }
+                var size = await RunAsync(["cat-file", "-s", $"{header[0]}:{relative}"], cancellationToken, allowFailure: true);
+                if (size.ExitCode != 0 || !long.TryParse(size.StdOut.Trim(), out var bytes) || bytes > NoteDocument.MaxBytes) continue;
+                var source = await RunAsync(["show", $"{header[0]}:{relative}"], cancellationToken, allowFailure: true);
+                if (source.ExitCode == 0) versions.Add(new(header[0], at, header[2], relative, source.StdOut));
+            }
+            if (truncated) break;
+        }
+        versions.Reverse();
+        return new(versions, truncated);
+    }
+
     public async Task<HistoricalNote> HistoricalNoteAsync(Guid id, string commit, CancellationToken cancellationToken = default)
     {
         if (!Regex.IsMatch(commit, "^[0-9a-fA-F]{40,64}$")) throw new ArgumentException("Invalid commit identifier.");
@@ -613,3 +652,9 @@ public sealed class GitBackgroundService(GitSyncService git, ILibraryStore libra
         await base.StopAsync(cancellationToken);
     }
 }
+
+/// <summary>A Markdown file as one commit saved it.</summary>
+public sealed record GitFileVersion(string Commit, DateTimeOffset At, string Author, string Path, string Source);
+
+/// <summary>Versions from the history, oldest first; <see cref="Truncated"/> when older ones were left out.</summary>
+public sealed record GitFileVersions(IReadOnlyList<GitFileVersion> Versions, bool Truncated);

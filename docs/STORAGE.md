@@ -75,7 +75,7 @@ The work lands in small pull requests, each safe to deploy alone:
 8. Comments in the database, written through to their files (migration 0005) (done). See "Comments" below.
 9. The switch itself, with the checks above and switching back (done). Then production switches. See "The switch" below.
 10. Share links and notifications in the database, written through to their files; a folder change closes its links in its own transaction (migration 0006) (done). See "Share links and notifications" below.
-11. Git history into `item_versions`.
+11. Git history copied into `item_versions`, once, below the versions the database recorded itself (migration 0007) (done). See "Git history" below.
 
 ### Database writes (step 5)
 
@@ -143,6 +143,13 @@ The database store creates, saves, captures, renames, moves, copies and deletes 
 - **Folder changes close their links in the same transaction.** While the database serves, a folder that's renamed, moved or deleted (alone or in a bulk operation) closes its share links in the change's own transaction. A change that fails closes nothing, and one that commits leaves no moment when an old link opens the folder's new place. Listeners hear once it commits. A link closed in the database stays closed, even when a write that read it earlier arrives later.
 - **Time.** Share link times are kept to the microsecond, as the database keeps them.
 
+### Git history (step 11)
+
+- **What's copied.** Every version of a Markdown note that a commit saved (added or changed), read as that commit saved it, becomes a row in `item_versions` with `saved_by` `git`, the commit's time as `saved_at` and the commit in `git_commit` (migration 0007). Deleted notes' versions are copied too, so they can be recovered from the database. Files without an id, over the note size limit or with a NUL are left out, and a commit that saved a note unchanged isn't a version of its own.
+- **Numbering.** Git's versions are numbered below the versions the database recorded itself (from zero down, for a note whose first database version is 1), oldest first, so a note's history reads in order whoever recorded it, and later saves carry on numbering as before. The database's first version is usually the text Git saved last (the copy took the note as Git had it); that one isn't copied twice.
+- **When.** `GitHistoryImportService` runs it once the database is ready and the copy of the files has made the library's row, and `library.history_imported_at` records that it ran. It takes the copy's advisory lock, so no save numbers a version while it inserts. A note that already has rows from Git is left alone. At most 20,000 versions are copied, the newest; older ones stay in Git only, and the log says so.
+- **Reading it.** History, restore and recovery still read Git; reading them from `item_versions` comes with phase 5, when Git goes.
+
 ### Follow-up list
 
 Minor findings from review, left for later. From step 9 on, every pull request is reviewed in full again.
@@ -169,7 +176,7 @@ Minor findings from review, left for later. From step 9 on, every pull request i
 - If the database's schema is newer than the build, the API refuses to touch it (`Incompatible`). This stops an old image from running against a newer schema after a rollback.
 - Never edit a migration that has shipped. Add a new one instead.
 
-## Schema (migrations 0001 to 0006)
+## Schema (migrations 0001 to 0007)
 
 - **`items`** holds every library entry. `kind` is `note`, `image`, `file`, `table` or `sheet`. Other columns:
   - `path` is unique, ignoring case. `folder` is generated from `path`.
@@ -178,7 +185,7 @@ Minor findings from review, left for later. From step 9 on, every pull request i
   - `revision`, `created_at` and `updated_at`.
   - `search` is a generated full-text vector: the title has weight A, the body weight C. Postgres caps one at 1 MB, so for a note whose full vector would be larger, `slate_search_vector` (migration 0002) indexes the title and the first 100,000 characters of the body instead.
   - Indexes: full text (GIN), title trigrams for fuzzy matching, a tag index on `front_matter->'tags'`, and `updated_at`.
-- **`item_versions`** keeps earlier revisions of an item, with who saved each (`saved_by`: `slate` or `mirror`). Deleting the item keeps them (migration 0003), and the same goes for its comment threads and share links, so a recovered note gets them back. A note that comes back numbers its revisions on from the ones it kept.
+- **`item_versions`** keeps earlier revisions of an item, with who saved each (`saved_by`: `slate`, `mirror` or `git`; a version copied from Git keeps its commit in `git_commit`, migration 0007). Deleting the item keeps them (migration 0003), and the same goes for its comment threads and share links, so a recovered note gets them back. A note that comes back numbers its revisions on from the ones it kept.
 - **`library.store`** says which store serves the library: `files` (the default; the database holds a checked copy) or `database` (after the cutover, with `cutover_at`). While it's `database`, the copy from the files refuses to run.
 - **`folders`** holds folder paths, including empty folders. A check rejects leading, trailing or doubled slashes.
 - **`comment_threads`** and **`comments`** hold review comments. A comment's author is a `user` or an `agent`. Migration 0005 adds each thread's and comment's `position` (their order in the note's comment file) and a linked note's `linked_title` and `linked_path`.

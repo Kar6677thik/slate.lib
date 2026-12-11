@@ -153,6 +153,8 @@ builder.Services.AddSingleton(provider => new Slate.Lib.Api.Database.LibraryMirr
 builder.Services.AddHostedService(provider => provider.GetRequiredService<Slate.Lib.Api.Database.LibraryMirrorService>());
 builder.Services.AddSingleton<Slate.Lib.Api.Database.ExportCheckService>();
 builder.Services.AddHostedService(provider => provider.GetRequiredService<Slate.Lib.Api.Database.ExportCheckService>());
+// Step 11: copy the Git history into the database's versions, once.
+builder.Services.AddHostedService<Slate.Lib.Api.Database.GitHistoryImportService>();
 builder.Services.Configure<ForwardedHeadersOptions>(options =>
 {
     options.ForwardedHeaders = ForwardedHeaders.XForwardedProto;
