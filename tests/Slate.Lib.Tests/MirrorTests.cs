@@ -250,6 +250,18 @@ public sealed class MirrorTests
         Assert.Equal(notes, await db.ScalarAsync<long>("select count(*) from items"));
         Assert.Equal(1L, await db.ScalarAsync<long>("select count(*) from library"));
         Assert.True((await Compare(db, one)).Matches);
+
+        // The service reports that as a failure, and a second manual run inside 30 seconds doesn't try again.
+        await using var database = new SlateDatabase(db.ConnectionString);
+        var startup = new DatabaseStartupService(database, NullLogger<DatabaseStartupService>.Instance);
+        await startup.StartAsync(CancellationToken.None);
+        await (startup.ExecuteTask ?? Task.CompletedTask);
+        var assets = new AssetStore(Options.Create(new AssetOptions { RootPath = Path.Combine(second.DerivedRoot, "assets") }));
+        var mirror = new LibraryMirrorService(database, other, assets, enabled: true, NullLogger<LibraryMirrorService>.Instance);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => mirror.RunAsync(CancellationToken.None, manual: true));
+        Assert.Equal("Failed", mirror.Status.State);
+        Assert.Contains("different library", mirror.Status.Detail);
+        Assert.Equal("Failed", (await mirror.RunAsync(CancellationToken.None, manual: true)).State);
     }
 
     [Fact]
