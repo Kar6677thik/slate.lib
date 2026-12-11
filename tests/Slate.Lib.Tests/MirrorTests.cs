@@ -267,7 +267,9 @@ public sealed class MirrorTests
         library.Snapshot();
         // A reread that fails partway leaves an incomplete list of notes; copying it would delete the rest from the database.
         fixture.Write("Clash.md", $"---\nid: {fixture.NoteId}\n---\n# Same ID as another note\n");
+        var before = library.LibraryVersion;
         Assert.ThrowsAny<Exception>(library.Refresh);
+        Assert.NotEqual(before, library.LibraryVersion); // so the mirror runs, and reports the failure
         Assert.Contains("incomplete", Assert.Throws<InvalidOperationException>(() => library.Snapshot()).Message);
         File.Delete(Path.Combine(fixture.Root, "Clash.md"));
         library.Refresh();

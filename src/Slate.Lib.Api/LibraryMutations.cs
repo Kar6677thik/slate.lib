@@ -443,6 +443,9 @@ public sealed partial class LibraryStore
     private void RebuildIndex()
     {
         indexComplete = false;
+        // A new version even if the reread then fails, so the database copy notices and reports it instead of still
+        // showing the last check as current.
+        Interlocked.Increment(ref mutationVersion);
         notes.Clear();
         cache.Clear();
         assetNoteIndex.Clear();
