@@ -1,5 +1,5 @@
 "use client";
-import { Children, isValidElement, useState, type ReactNode } from "react";
+import { Children, createContext, isValidElement, useContext, useState, type ReactNode } from "react";
 import dynamic from "next/dynamic";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -144,6 +144,23 @@ function CodeBlock({ children }: { children: ReactNode }) {
     </div>
   );
 }
+// What a code block needs from the note it's in. Passed by context so the block renderer can be one stable component:
+// ReactMarkdown remounts a component whose function changes, which would throw away a sheet's selection on every save.
+type BlockSource = { source: string; title?: string; onEditBlock?: MarkdownProps["onEditBlock"]; shared: boolean };
+const BlockContext = createContext<BlockSource>({ source: "", shared: false });
+function BlockRenderer({ node, children }: { node?: { position?: unknown }; children?: ReactNode }) {
+  const { source, title, onEditBlock, shared } = useContext(BlockContext);
+  const sheet = sheetBlock(source, node?.position as Position);
+  if (!sheet) return <CodeBlock>{children}</CodeBlock>;
+  return (
+    <SheetGrid
+      csv={sheet.csv}
+      header={sheet.header}
+      title={title}
+      onChange={onEditBlock && !shared ? (csv) => onEditBlock(sheet.start, sheet.end, renderBlock(csv, sheet.header)) : undefined}
+    />
+  );
+}
 export default function Markdown(props: MarkdownProps) {
   const source = normalizeMathDelimiters(props.source);
   // Rewriting delimiters shifts source offsets, so task toggling only stays enabled when nothing was rewritten.
@@ -202,6 +219,7 @@ export function MarkdownBody({
   }
   return (
     <article className="markdown">
+      <BlockContext.Provider value={{ source, title, onEditBlock, shared: !!shared }}>
       <ReactMarkdown
         remarkPlugins={[
           remarkGfm,
@@ -259,18 +277,7 @@ export function MarkdownBody({
           h4: ({ children }) => heading(4, children),
           h5: ({ children }) => heading(5, children),
           h6: ({ children }) => heading(6, children),
-          pre: ({ node, children }) => {
-            const sheet = sheetBlock(source, node?.position as Position);
-            if (!sheet) return <CodeBlock>{children}</CodeBlock>;
-            return (
-              <SheetGrid
-                csv={sheet.csv}
-                header={sheet.header}
-                title={title}
-                onChange={onEditBlock && !shared ? (csv) => onEditBlock(sheet.start, sheet.end, renderBlock(csv, sheet.header)) : undefined}
-              />
-            );
-          },
+          pre: BlockRenderer,
           a: ({ children, href }) => {
             const id = assetId(href);
             if (id && shared)
@@ -373,6 +380,7 @@ export function MarkdownBody({
       >
         {source}
       </ReactMarkdown>
+      </BlockContext.Provider>
     </article>
   );
 }
