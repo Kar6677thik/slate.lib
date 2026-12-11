@@ -125,10 +125,16 @@ public static class LibraryCutover
         var store = new DatabaseLibraryStore(source, paths, files, import.Run, assets);
         var databaseComments = new DatabaseCommentFiles(source, comments);
         import.CommentLock = databaseComments.Lock;
-        LibraryServing ServeDatabase(string? detail = null, string? problem = null, (ExportCheck, ExportCheck, DateTimeOffset)? check = null)
+        store.Comments = databaseComments;
+        void MarkServes()
         {
             Directory.CreateDirectory(Path.GetDirectoryName(serves)!);
             File.WriteAllText(serves, DateTimeOffset.UtcNow.ToString("O"));
+        }
+        // A marker that can't be written fails startup: the files must not serve once the database may have served.
+        LibraryServing ServeDatabase(string? detail = null, string? problem = null, (ExportCheck, ExportCheck, DateTimeOffset)? check = null)
+        {
+            MarkServes();
             return new() { Store = LibraryServing.Database, Library = store, DatabaseStore = store, DatabaseComments = databaseComments, Import = import, Detail = detail, Problem = problem, StartupCheck = check };
         }
 
@@ -151,6 +157,7 @@ public static class LibraryCutover
 
         if (wanted == LibraryServing.Database)
         {
+            var recorded = false;
             try
             {
                 var commentFiles = comments.All();
@@ -167,14 +174,19 @@ public static class LibraryCutover
                     logger.LogCritical("{Reason}", reason);
                     return ServeFiles(reason);
                 }
+                // Marked before the database records it, so a marker that can't be written leaves nothing switched.
+                MarkServes();
                 Record(source, files.LibraryId, LibraryServing.Database);
+                recorded = true;
                 files.EarlierBulkOperations = null;
                 logger.LogWarning("The library switched to the database: {Notes} notes, {Folders} folders and {Reads} reads checked against the files.", snapshot.Notes.Count, snapshot.Folders.Count, reads);
                 return ServeDatabase();
             }
-            catch (Exception exception) when (Unchecked(exception))
+            catch (Exception exception) when (Unchecked(exception) && !recorded)
             {
                 // A comment file or note that can't be read, or the database failing partway: nothing switched.
+                try { File.Delete(serves); }
+                catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException) { logger.LogWarning("The marker {Path} couldn't be removed: {Reason}", serves, cleanup.Message); }
                 var reason = "The first switch to the database was refused: " + exception.Message + " The files serve.";
                 logger.LogCritical(exception, "{Reason}", reason);
                 return ServeFiles(reason);

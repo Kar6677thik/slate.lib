@@ -225,6 +225,45 @@ public sealed class CutoverStoreContractTests : IDisposable
     }
 
     [Fact]
+    public async Task AFirstSwitchThatCantMarkTheLibraryLeavesNothingSwitched()
+    {
+        if (TestDatabase.Server is null) return;
+        using var fixture = new TestLibrary();
+        var setup = Start(fixture);
+        // A directory where the marker goes: the switch stops before the database records it.
+        Directory.CreateDirectory(Disk(setup, ".slate/database-serves"));
+        var serving = Boot(setup, "database");
+        Assert.False(serving.ServesDatabase);
+        Assert.Contains("refused", serving.Detail);
+        Assert.Equal(0L, await setup.Db.ScalarAsync<long>("select count(*) from library where store = 'database'"));
+    }
+
+    [Fact]
+    public void ARefreshWaitsForCommentFilesTheDatabaseHasntWrittenAndAGitImportWritesThemFirst()
+    {
+        if (TestDatabase.Server is null) return;
+        using var fixture = new TestLibrary();
+        var setup = Start(fixture);
+        var serving = Boot(setup, "database");
+        var storage = serving.DatabaseComments!;
+        var comments = new NoteCommentStore(setup.Paths, serving.Library, null, storage);
+        var file = Disk(setup, $".slate/comments/{fixture.NoteId:D}.json");
+        Directory.CreateDirectory(file);
+        comments.Create(fixture.NoteId, new(new(CommentAnchor.Page), "Kept anyway."));
+        Assert.True(storage.Behind);
+        // Rereading the files now would put the older comment file back over the reply.
+        Assert.Throws<LibraryConflictException>(() => serving.Library.Refresh());
+
+        Directory.Delete(file);
+        serving.Library.RefreshAfterGitImport([]);
+        Assert.False(storage.Behind);
+        Assert.Contains("Kept anyway.", File.ReadAllText(file));
+        Assert.Equal("Kept anyway.", storage.Load(fixture.NoteId).Threads.Single().Comments[0].Body);
+        serving.Library.Refresh();
+        Assert.Equal("Kept anyway.", storage.Load(fixture.NoteId).Threads.Single().Comments[0].Body);
+    }
+
+    [Fact]
     public async Task FilesDontServeWhileTheDatabaseThatServedLastCantBeReached()
     {
         if (TestDatabase.Server is null) return;

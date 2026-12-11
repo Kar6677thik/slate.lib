@@ -25,6 +25,8 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     private volatile bool behind;
 
     public Guid LibraryId => files.LibraryId;
+    /// <summary>The comment storage serving beside this store; a refresh waits for its unwritten files too.</summary>
+    public DatabaseCommentFiles? Comments { get; set; }
     /// <summary>The file store this store writes through to.</summary>
     internal LibraryStore Files => files;
     public string LibraryVersion => files.LibraryVersion;
@@ -46,7 +48,10 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     /// versions are kept): its file is what a delete whose write-through failed left behind, and it's removed. Runs under
     /// the writer lock, so no change interleaves.
     /// </summary>
-    public ExportCheck VerifyExport() => files.WithWriterLock(() =>
+    public ExportCheck VerifyExport() => VerifyExport(null);
+
+    /// <param name="leave">Relative paths left as the files hold them: a Git import's changes, about to be taken in.</param>
+    private ExportCheck VerifyExport(IReadOnlySet<string>? leave) => files.WithWriterLock(() =>
     {
         List<string> folders;
         List<LibraryNote> notes;
@@ -82,8 +87,10 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         }
 
         var held = disk.Notes.ToDictionary(note => note.Id);
+        bool Left(string path) => leave?.Contains(path) == true;
         foreach (var note in notes.OrderBy(note => note.Path, StringComparer.Ordinal))
         {
+            if (held.TryGetValue(note.Id, out var left) && (Left(left.Path) || Left(note.Path)) || Left(note.Path)) { held.Remove(note.Id); continue; }
             if (!held.Remove(note.Id, out var copy)) { Repair(new FileChange.WriteNote(note.Id, note.Path, note.Markdown)); continue; }
             var moved = !string.Equals(copy.Path, note.Path, StringComparison.Ordinal);
             if (!moved && copy.Source == note.Markdown) continue;
@@ -100,13 +107,13 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
             if (!File.Exists(Path.Combine(full, ".gitkeep")) && Directory.Exists(full) && !Directory.EnumerateFileSystemEntries(full).Any())
                 Repair(new FileChange.AddFolder(folder));
         }
-        foreach (var stale in held.Values.Where(note => deleted.Contains(note.Id)).ToList())
+        foreach (var stale in held.Values.Where(note => deleted.Contains(note.Id) && !Left(note.Path)).ToList())
         {
             Repair(new FileChange.DeleteItem(stale.Path, stale.Id, false));
             held.Remove(stale.Id);
         }
         var extra = held.Values.Select(note => note.Path).Concat(onDisk).Order(StringComparer.Ordinal).ToList();
-        if (failed == 0) behind = false;
+        if (failed == 0 && leave is null) behind = false;
         return new ExportCheck(notes.Count + folders.Count, rewritten, failed, extra);
     });
 
@@ -252,12 +259,31 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     /// (its write-through failed and no export check has caught up yet), that would put the older file back over it, so
     /// the refresh is refused until the export check has run. A Git import isn't refused: its changes have to be taken in.
     /// </summary>
-    public void Refresh()
+    public void Refresh() => files.WithWriterLock(() =>
     {
-        if (behind) throw new LibraryConflictException("Some changes saved in the library haven't reached its files yet; the export check catches them up within a minute. Refresh again then.");
-        Delegate(() => { files.Refresh(); return 0; });
-    }
-    public void RefreshAfterGitImport(IReadOnlyList<string> changedPaths) => Delegate(() => { files.RefreshAfterGitImport(changedPaths); return 0; });
+        // Checked under the lock, so a change whose write-through fails can't land between the check and the import.
+        if (behind || Comments?.Behind == true)
+            throw new LibraryConflictException("Some changes saved in the library haven't reached its files yet; the export check catches them up within a minute. Refresh again then.");
+        return Delegate(() => { files.Refresh(); return 0; });
+    });
+
+    /// <summary>
+    /// Takes in what a Git import changed. Changes the database holds that never reached the files are written to them
+    /// first, except where Git just changed the same file, so the import (which reads every file) doesn't undo them.
+    /// One that still can't be written is logged by the export check's count; the import goes ahead, since Git's
+    /// changes are already in the files.
+    /// </summary>
+    public void RefreshAfterGitImport(IReadOnlyList<string> changedPaths) => files.WithWriterLock(() =>
+    {
+        var leave = changedPaths.ToHashSet(StringComparer.Ordinal);
+        if (behind)
+        {
+            try { VerifyExport(leave); }
+            catch (Exception exception) when (exception is not OperationCanceledException) { Interlocked.Increment(ref exportFailures); }
+        }
+        if (Comments is { Behind: true } comments) comments.CatchUp(leave);
+        return Delegate(() => { files.RefreshAfterGitImport(changedPaths); return 0; });
+    });
 
     private T Delegate<T>(Func<T> change)
     {

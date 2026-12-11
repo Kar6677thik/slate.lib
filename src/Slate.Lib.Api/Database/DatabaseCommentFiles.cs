@@ -22,6 +22,28 @@ public sealed class DatabaseCommentFiles(NpgsqlDataSource source, CommentFiles f
     // the export check looks here too, until it has rewritten the file.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, byte> unwritten = new();
 
+    /// <summary>Some comment change reached the database but not its file, and nothing has written it since.</summary>
+    public bool Behind => !unwritten.IsEmpty;
+
+    /// <summary>
+    /// Writes the comment files changes couldn't, from the database, except those <paramref name="leave"/> names (relative
+    /// paths whose outside change is about to be taken in). Returns how many still couldn't be written.
+    /// </summary>
+    public int CatchUp(IReadOnlySet<string> leave)
+    {
+        lock (writing)
+        {
+            var failed = 0;
+            foreach (var id in unwritten.Keys.ToList())
+            {
+                if (leave.Contains(NoteCommentStore.RelativeDirectory + "/" + id.ToString("D") + ".json")) continue;
+                try { files.Save(Load(id)); unwritten.TryRemove(id, out _); }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException) { failed++; }
+            }
+            return failed;
+        }
+    }
+
     /// <summary>Changes committed to the database whose comment file couldn't be written.</summary>
     public long ExportFailures => Interlocked.Read(ref exportFailures);
 
