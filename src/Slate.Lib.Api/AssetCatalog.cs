@@ -35,6 +35,11 @@ public sealed partial class AssetStore
             return new(page, selected.Length, selected.Sum(x => x.ByteSize), selected.Skip(page * 20).Take(20).Select(x => new AssetListing(x, referenceCount(x.Id))).ToArray());
         }
     }
+    /// <summary>Every attachment's metadata, oldest first.</summary>
+    public IReadOnlyList<AssetMetadata> All()
+    {
+        lock (catalogGate) return [.. catalog.Values.OrderBy(x => x.CreatedAt).ThenBy(x => x.Id)];
+    }
     public bool IsRemoved(Guid id)
     {
         var receipt = Path.Combine(cleanup, id + ".json"); if (!File.Exists(receipt)) return false;

@@ -41,6 +41,7 @@ import {
   type NoteShare,
   type CreatedNoteShare,
   type NoteShareListing,
+  type DatabaseStatus,
 } from "./contracts";
 export function normalizeServer(value: string) {
   const url = new URL(value.trim());
@@ -574,6 +575,9 @@ export class SlateApi {
   }
   shares(noteId: string, signal?: AbortSignal) {
     return this.request<NoteShare[]>(`v1/notes/${noteId}/shares`, {}, signal);
+  }
+  database(signal?: AbortSignal) {
+    return this.request<DatabaseStatus>("v1/database", {}, signal);
   }
   allShares(signal?: AbortSignal) {
     return this.request<NoteShareListing[]>("v1/shares", {}, signal);

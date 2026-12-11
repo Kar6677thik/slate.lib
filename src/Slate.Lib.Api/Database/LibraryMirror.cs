@@ -1,0 +1,346 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Npgsql;
+using Slate.Lib.Core;
+
+namespace Slate.Lib.Api.Database;
+
+/// <summary>What one mirror run changed in the database.</summary>
+public sealed record MirrorRun(int Inserted, int Updated, int Deleted, int Folders, int Assets, int AssetLinks);
+
+/// <summary>One way the database copy and the Markdown library disagree. <see cref="Kind"/> is missing, extra or different.</summary>
+public sealed record MirrorDifference(string Kind, string What, string Where);
+
+/// <summary>The result of reading the database copy back and comparing it with the library it was copied from.</summary>
+public sealed record MirrorComparison(DateTimeOffset CheckedAt, int Items, int Folders, int Listings, int Missing, int Extra, int Different,
+    IReadOnlyList<MirrorDifference> Examples)
+{
+    public bool Matches => Missing == 0 && Extra == 0 && Different == 0;
+}
+
+/// <summary>
+/// The mirror's condition. <see cref="State"/> is Off, Waiting (for the database), Syncing, InSync, Different or Failed.
+/// </summary>
+public sealed record MirrorStatus(string State, DateTimeOffset? SyncedAt, string? LibraryVersion, MirrorRun? LastRun, MirrorComparison? Comparison, string? Detail);
+
+/// <summary>A database folder listing entry, the shape the cutover will serve.</summary>
+public sealed record MirrorEntry(string Name, string Path, bool IsDirectory, Guid? Id, string? Title);
+
+/// <summary>
+/// Copies the Markdown library into the database (phase 2 of docs/STORAGE.md) and checks the copy. A note's
+/// <c>body</c> is its exact Markdown source, front matter included, so the copy can be served byte for byte at cutover;
+/// <c>front_matter</c> is a parsed copy of the fields Slate reads, for queries. The library stays the source of truth:
+/// every run makes the database match it, and nothing reads from the database yet.
+/// </summary>
+public static class LibraryMirror
+{
+    // Distinct from the migration lock. Only one mirror run writes at a time, across every API process.
+    private const long LockKey = 0x534C_4154_4502;
+    private const int MaxExamples = 20;
+
+    public static async Task<MirrorRun> SyncAsync(NpgsqlDataSource source, LibrarySnapshot snapshot, IReadOnlyList<AssetMetadata> assets, CancellationToken cancellationToken = default)
+    {
+        await using var connection = await source.OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await Execute(connection, transaction, "select pg_advisory_xact_lock(@key)", cancellationToken, ("key", LockKey));
+        await Execute(connection, transaction, "insert into library (id, schema_version) values (@id, 1) on conflict (id) do nothing", cancellationToken, ("id", snapshot.LibraryId));
+
+        var stored = new Dictionary<Guid, (string Path, string Title, string Hash)>();
+        await using (var command = new NpgsqlCommand("select id, path, title, encode(sha256(convert_to(body, 'UTF8')), 'hex') from items where kind = 'note'", connection, transaction))
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+            while (await reader.ReadAsync(cancellationToken)) stored[reader.GetGuid(0)] = (reader.GetString(1), reader.GetString(2), reader.GetString(3));
+
+        var ids = snapshot.Notes.Select(n => n.Id).ToArray();
+        var deleted = await Execute(connection, transaction, "delete from items where kind = 'note' and not (id = any(@ids))", cancellationToken, ("ids", ids));
+
+        var changed = snapshot.Notes.Where(n => !stored.TryGetValue(n.Id, out var s) || s.Path != n.Path || s.Title != n.Title || s.Hash != Hash(n.Source)).ToArray();
+        // A note moving to a path another note is leaving (a swap, or a case-only rename) would trip the unique path index
+        // mid-transaction, so movers step aside first.
+        var moving = changed.Where(n => stored.TryGetValue(n.Id, out var s) && s.Path != n.Path).Select(n => n.Id).ToArray();
+        if (moving.Length > 0)
+            await Execute(connection, transaction, "update items set path = '.slate-moving/' || id::text where id = any(@ids)", cancellationToken, ("ids", moving));
+
+        int inserted = 0, updated = 0;
+        foreach (var note in changed)
+        {
+            var (frontMatter, created, modified) = Describe(note);
+            long revision;
+            await using (var command = new NpgsqlCommand("""
+                insert into items (id, kind, path, title, body, front_matter, created_at, updated_at)
+                values (@id, 'note', @path, @title, @body, @front_matter::jsonb, @created, @updated)
+                on conflict (id) do update set path = excluded.path, title = excluded.title, body = excluded.body,
+                    front_matter = excluded.front_matter, revision = items.revision + 1, updated_at = now()
+                returning revision
+                """, connection, transaction))
+            {
+                command.Parameters.AddWithValue("id", note.Id);
+                command.Parameters.AddWithValue("path", note.Path);
+                command.Parameters.AddWithValue("title", note.Title);
+                command.Parameters.AddWithValue("body", note.Source);
+                command.Parameters.AddWithValue("front_matter", frontMatter);
+                command.Parameters.AddWithValue("created", created);
+                command.Parameters.AddWithValue("updated", modified);
+                revision = (long)(await command.ExecuteScalarAsync(cancellationToken))!;
+            }
+            if (revision == 1) inserted++; else updated++;
+            await Execute(connection, transaction, """
+                insert into item_versions (item_id, revision, path, title, body, front_matter, saved_by)
+                values (@id, @revision, @path, @title, @body, @front_matter::jsonb, 'mirror')
+                """, cancellationToken, ("id", note.Id), ("revision", revision), ("path", note.Path), ("title", note.Title), ("body", note.Source), ("front_matter", frontMatter));
+        }
+
+        var folders = snapshot.Folders.ToArray();
+        await Execute(connection, transaction, "delete from folders where not (path = any(@paths))", cancellationToken, ("paths", folders));
+        await Execute(connection, transaction, "insert into folders (path) select unnest(@paths::text[]) on conflict do nothing", cancellationToken, ("paths", folders));
+
+        await Execute(connection, transaction, """
+            insert into assets (id, original_filename, content_type, byte_size, sha256, extension, inline_image, created_at)
+            select * from unnest(@ids::uuid[], @names::text[], @types::text[], @sizes::bigint[], @hashes::text[], @extensions::text[], @inline::boolean[], @created::timestamptz[])
+            on conflict (id) do update set original_filename = excluded.original_filename, content_type = excluded.content_type,
+                byte_size = excluded.byte_size, sha256 = excluded.sha256, extension = excluded.extension, inline_image = excluded.inline_image
+            """, cancellationToken,
+            ("ids", assets.Select(a => a.Id).ToArray()), ("names", assets.Select(a => a.OriginalFilename).ToArray()),
+            ("types", assets.Select(a => a.ContentType).ToArray()), ("sizes", assets.Select(a => a.ByteSize).ToArray()),
+            ("hashes", assets.Select(a => a.Sha256).ToArray()), ("extensions", assets.Select(a => a.Extension).ToArray()),
+            ("inline", assets.Select(a => a.InlineImage).ToArray()), ("created", assets.Select(a => a.CreatedAt.ToUniversalTime()).ToArray()));
+        await Execute(connection, transaction, "delete from assets where not (id = any(@ids))", cancellationToken, ("ids", assets.Select(a => a.Id).ToArray()));
+
+        var links = AssetLinks(snapshot, assets);
+        var linkItems = links.Select(l => l.Item).ToArray();
+        var linkAssets = links.Select(l => l.Asset).ToArray();
+        await Execute(connection, transaction, """
+            delete from item_assets ia where not exists (
+                select 1 from unnest(@items::uuid[], @assets::uuid[]) as wanted (item_id, asset_id)
+                where wanted.item_id = ia.item_id and wanted.asset_id = ia.asset_id)
+            """, cancellationToken, ("items", linkItems), ("assets", linkAssets));
+        await Execute(connection, transaction, "insert into item_assets (item_id, asset_id) select * from unnest(@items::uuid[], @assets::uuid[]) on conflict do nothing",
+            cancellationToken, ("items", linkItems), ("assets", linkAssets));
+
+        await transaction.CommitAsync(cancellationToken);
+        return new(inserted, updated, deleted, folders.Length, assets.Count, links.Count);
+    }
+
+    /// <summary>
+    /// Reads the whole copy back and compares it with <paramref name="snapshot"/>: every note's path, title and exact
+    /// source (by hash), every folder, every note-to-attachment link, and every folder listing as the database would serve it
+    /// against <paramref name="list"/>, the library's own listing.
+    /// </summary>
+    public static async Task<MirrorComparison> CompareAsync(NpgsqlDataSource source, LibrarySnapshot snapshot, IReadOnlyList<AssetMetadata> assets,
+        Func<string, IReadOnlyList<LibraryEntry>> list, CancellationToken cancellationToken = default)
+    {
+        var differences = new List<MirrorDifference>();
+        int missing = 0, extra = 0, different = 0;
+        void Note(string kind, string what, string where)
+        {
+            if (kind == "missing") missing++; else if (kind == "extra") extra++; else different++;
+            if (differences.Count < MaxExamples) differences.Add(new(kind, what, where));
+        }
+
+        await using var connection = await source.OpenConnectionAsync(cancellationToken);
+        // Bodies are compared by a SHA-256 Postgres computes over what it stored, so a check doesn't pull every note across.
+        var stored = new Dictionary<Guid, (string Path, string Title, string Body)>();
+        await using (var command = new NpgsqlCommand("select id, path, title, encode(sha256(convert_to(body, 'UTF8')), 'hex') from items where kind = 'note'", connection))
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+            while (await reader.ReadAsync(cancellationToken)) stored[reader.GetGuid(0)] = (reader.GetString(1), reader.GetString(2), reader.GetString(3));
+        foreach (var note in snapshot.Notes)
+        {
+            if (!stored.Remove(note.Id, out var copy)) { Note("missing", "note", note.Path); continue; }
+            if (copy.Path != note.Path) Note("different", "path", note.Path);
+            if (copy.Title != note.Title) Note("different", "title", note.Path);
+            if (copy.Body != Hash(note.Source)) Note("different", "body", note.Path);
+        }
+        foreach (var (_, copy) in stored) Note("extra", "note", copy.Path);
+
+        var folders = new HashSet<string>(StringComparer.Ordinal);
+        await using (var command = new NpgsqlCommand("select path from folders", connection))
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+            while (await reader.ReadAsync(cancellationToken)) folders.Add(reader.GetString(0));
+        foreach (var folder in snapshot.Folders) if (!folders.Remove(folder)) Note("missing", "folder", folder);
+        foreach (var folder in folders) Note("extra", "folder", folder);
+
+        var links = AssetLinks(snapshot, assets).ToHashSet();
+        var paths = snapshot.Notes.ToDictionary(n => n.Id, n => n.Path);
+        await using (var command = new NpgsqlCommand("select item_id, asset_id from item_assets", connection))
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+            while (await reader.ReadAsync(cancellationToken))
+                if (!links.Remove((reader.GetGuid(0), reader.GetGuid(1)))) Note("extra", "attachment link", reader.GetGuid(1).ToString());
+        foreach (var (item, asset) in links) Note("missing", "attachment link", paths.GetValueOrDefault(item, item.ToString()) + " → " + asset);
+
+        var listings = 0;
+        foreach (var folder in snapshot.Folders.Prepend(""))
+        {
+            listings++;
+            IReadOnlyList<LibraryEntry> expected;
+            try { expected = list(folder); }
+            catch (Exception exception) when (exception is IOException or InvalidDataException or ArgumentException) { Note("different", "listing (" + exception.Message + ")", Where(folder)); continue; }
+            var actual = (await ListFolderAsync(connection, folder, cancellationToken)).ToDictionary(e => e.Path, StringComparer.Ordinal);
+            foreach (var entry in expected)
+            {
+                if (!actual.Remove(entry.Path, out var copy)) Note("missing", "listing entry", entry.Path);
+                else if (copy.IsDirectory != entry.IsDirectory || copy.Id != entry.Id || copy.Title != entry.Title || copy.Name != entry.Name)
+                    Note("different", "listing entry", entry.Path);
+            }
+            foreach (var path in actual.Keys) Note("extra", "listing entry", path);
+        }
+
+        return new(DateTimeOffset.UtcNow, snapshot.Notes.Count, snapshot.Folders.Count, listings, missing, extra, different, differences);
+    }
+
+    /// <summary>A folder's subfolders, then its items, by name: the listing the database will serve after cutover.</summary>
+    public static async Task<IReadOnlyList<MirrorEntry>> ListFolderAsync(NpgsqlDataSource source, string folder, CancellationToken cancellationToken = default)
+    {
+        await using var connection = await source.OpenConnectionAsync(cancellationToken);
+        return await ListFolderAsync(connection, folder, cancellationToken);
+    }
+
+    private static async Task<IReadOnlyList<MirrorEntry>> ListFolderAsync(NpgsqlConnection connection, string folder, CancellationToken cancellationToken)
+    {
+        var entries = new List<MirrorEntry>();
+        await using var command = new NpgsqlCommand("""
+            select regexp_replace(path, '^.*/', '') as name, path, true as is_directory, null::uuid as id, null::text as title
+            from folders
+            where lower(case when strpos(path, '/') = 0 then '' else regexp_replace(path, '/[^/]*$', '') end) = lower(@folder)
+            union all
+            select regexp_replace(path, '^.*/', ''), path, false, id, title from items where lower(folder) = lower(@folder)
+            order by is_directory desc, name
+            """, connection);
+        command.Parameters.AddWithValue("folder", folder);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            entries.Add(new(reader.GetString(0), reader.GetString(1), reader.GetBoolean(2), reader.IsDBNull(3) ? null : reader.GetGuid(3), reader.IsDBNull(4) ? null : reader.GetString(4)));
+        return entries;
+    }
+
+    /// <summary>The links from notes to attachments the catalog still holds, as the library's own attachment index counts them.</summary>
+    private static List<(Guid Item, Guid Asset)> AssetLinks(LibrarySnapshot snapshot, IReadOnlyList<AssetMetadata> assets)
+    {
+        var known = assets.Select(a => a.Id).ToHashSet();
+        return [.. snapshot.Notes.SelectMany(n => AssetReferences.Extract(n.Path, n.Source).Where(known.Contains).Select(asset => (n.Id, asset)))];
+    }
+
+    /// <summary>The front matter Slate reads, as JSON, plus the note's own created and updated times when it records them.</summary>
+    private static (string Json, DateTimeOffset Created, DateTimeOffset Updated) Describe(SnapshotNote note)
+    {
+        var now = DateTimeOffset.UtcNow;
+        NoteDocument parsed;
+        try { parsed = NoteDocument.Parse(note.Source, note.Path); }
+        catch (Exception exception) when (exception is InvalidDataException or ArgumentException or FormatException) { return ("{}", now, now); }
+        var fields = new Dictionary<string, object>();
+        if (parsed.Tags.Count > 0) fields["tags"] = parsed.Tags;
+        if (parsed.Aliases.Count > 0) fields["aliases"] = parsed.Aliases;
+        if (parsed.Type is { } type) fields["type"] = type;
+        if (parsed.Status is { } status) fields["status"] = status;
+        if (parsed.Created is { } created) fields["created"] = created;
+        if (parsed.Modified is { } modified) fields["updated"] = modified;
+        var createdAt = (parsed.Created ?? now).ToUniversalTime();
+        return (JsonSerializer.Serialize(fields), createdAt, (parsed.Modified ?? parsed.Created ?? now).ToUniversalTime());
+    }
+
+    private static string Hash(string source) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(source))).ToLowerInvariant();
+
+    private static string Where(string folder) => folder.Length == 0 ? "(library root)" : folder;
+
+    private static async Task<int> Execute(NpgsqlConnection connection, NpgsqlTransaction transaction, string sql, CancellationToken cancellationToken, params (string Name, object Value)[] parameters)
+    {
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value);
+        return await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+}
+
+/// <summary>
+/// Keeps the database copy in step with the library: once the database is ready, and again whenever the library
+/// changes (checked every two seconds), it copies the library, reads the copy back and records whether they match.
+/// Off when <c>Database:Mirror</c> is false. Nothing reads from the copy yet, so a failure here never affects notes.
+/// </summary>
+public sealed class LibraryMirrorService(SlateDatabase database, LibraryStore library, AssetStore assets, bool enabled, ILogger<LibraryMirrorService> logger) : BackgroundService
+{
+    private static readonly TimeSpan Poll = TimeSpan.FromSeconds(2);
+    private readonly SemaphoreSlim running = new(1, 1);
+    private readonly Lock gate = new();
+    private MirrorStatus status = new(enabled && database.Configured ? "Waiting" : "Off", null, null, null, null,
+        !database.Configured ? "The database is not configured." : enabled ? null : "Database:Mirror is false.");
+    private string? copied;
+
+    public MirrorStatus Status { get { lock (gate) return status; } }
+    public bool Enabled => enabled && database.Configured;
+
+    /// <summary>Copies the library and compares the copy now, waiting for any run already under way.</summary>
+    public async Task<MirrorStatus> RunAsync(CancellationToken cancellationToken)
+    {
+        if (database.Source is not { } source || !Enabled) return Status;
+        await running.WaitAsync(cancellationToken);
+        try
+        {
+            var snapshot = library.Snapshot();
+            var catalog = assets.All();
+            Set(Status with { State = "Syncing", Detail = null });
+            var run = await LibraryMirror.SyncAsync(source, snapshot, catalog, cancellationToken);
+            var comparison = await LibraryMirror.CompareAsync(source, snapshot, catalog, folder => ListAll(folder), cancellationToken);
+            if (library.LibraryVersion != snapshot.Version)
+            {
+                // The library moved on while this ran, so the listings compared may be newer than the copy. Run again soon.
+                Set(new("Syncing", DateTimeOffset.UtcNow, snapshot.Version, run, Status.Comparison, "The library changed during the check; checking again."));
+                return Status;
+            }
+            copied = snapshot.Version;
+            if (!comparison.Matches)
+                logger.LogWarning("The database copy differs from the library: {Missing} missing, {Extra} extra, {Different} different. First: {First}",
+                    comparison.Missing, comparison.Extra, comparison.Different, comparison.Examples.FirstOrDefault());
+            Set(new(comparison.Matches ? "InSync" : "Different", DateTimeOffset.UtcNow, snapshot.Version, run, comparison, null));
+            return Status;
+        }
+        finally { running.Release(); }
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        if (!Enabled) return;
+        var backoff = Poll;
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            var delay = Poll;
+            switch (database.Status.State)
+            {
+                case "Ready":
+                    if (copied != library.LibraryVersion)
+                        try
+                        {
+                            await RunAsync(stoppingToken);
+                            backoff = Poll;
+                        }
+                        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
+                        catch (Exception exception)
+                        {
+                            Set(Status with { State = "Failed", Detail = exception.Message });
+                            logger.LogWarning("Copying the library to the database failed; retrying in {Delay}: {Reason}", backoff, exception.Message);
+                            delay = backoff;
+                            backoff = TimeSpan.FromSeconds(Math.Min(60, backoff.TotalSeconds * 2));
+                        }
+                    break;
+                case "Incompatible" or "NotConfigured":
+                    Set(Status with { State = "Off", Detail = "The database is " + database.Status.State + "." });
+                    return;
+                default:
+                    if (Status.State != "Waiting") Set(Status with { State = "Waiting" });
+                    break;
+            }
+            try { await Task.Delay(delay, stoppingToken); } catch (OperationCanceledException) { return; }
+        }
+    }
+
+    private IReadOnlyList<LibraryEntry> ListAll(string folder)
+    {
+        var entries = new List<LibraryEntry>();
+        for (int? page = 0; page is { } current;)
+        {
+            var listing = library.List(folder, current);
+            entries.AddRange(listing.Entries);
+            page = listing.NextPage;
+        }
+        return entries;
+    }
+
+    private void Set(MirrorStatus value) { lock (gate) status = value; }
+}

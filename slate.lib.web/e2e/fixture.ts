@@ -303,6 +303,17 @@ export async function mockSlate(page: Page, options: { generationEnabled?: boole
         indexState: "Ready",
         git: { state: "Synced", pending: false },
       });
+    if (path === "v1/database")
+      return respond({
+        state: "Ready",
+        schemaVersion: 1,
+        latestSchemaVersion: 1,
+        mirror: {
+          state: "InSync",
+          syncedAt: new Date(0).toISOString(),
+          comparison: { checkedAt: new Date(0).toISOString(), items: notes.size, folders: 2, missing: 0, extra: 0, different: 0 },
+        },
+      });
     if (path === "v1/sync") return respond({ state: "Synced", pending: false });
     if (path === "v1/library/refresh") return route.fulfill({ status: 204 });
     if (path === "v1/library/bulk/preview") {

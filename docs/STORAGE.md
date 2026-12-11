@@ -24,10 +24,21 @@ Slate's library is moving from Markdown files with Git sync and a Lucene index t
 | Setting | Meaning |
 | --- | --- |
 | `Database__ConnectionString` | An Npgsql connection string. When it's empty, the database is off and `/v1/database` reports `NotConfigured`. |
+| `Database__Mirror` | `false` stops the phase 2 copy (below). On by default when the database is configured. |
 
 When the API starts, it connects in the background and applies any pending migrations. If Postgres isn't reachable, it retries with backoff from 2 seconds up to 60 seconds and reports `Unavailable`. Startup never blocks on the database during phases 1 and 2.
 
-`GET /v1/database` reports `state`, `schemaVersion`, `latestSchemaVersion`, `migratedAt` and `detail`. The state is one of `NotConfigured`, `Starting`, `Ready`, `Unavailable` or `Incompatible`.
+`GET /v1/database` reports `state`, `schemaVersion`, `latestSchemaVersion`, `migratedAt`, `detail` and `mirror`. The state is one of `NotConfigured`, `Starting`, `Ready`, `Unavailable` or `Incompatible`. **Settings → Storage** in the web app shows the same thing in one line.
+
+## The copy (phase 2)
+
+While the Markdown library is still the source of truth, the API keeps a copy of it in the database and checks the copy after every change. Nothing reads from the copy yet; it's how phase 3 gets proven safe.
+
+- **When it runs.** Once the database is `Ready`, and again whenever the library changes. It checks for changes every two seconds. `POST /v1/database/mirror` runs it at once.
+- **What it copies.** Every note, folder and attachment record, and which notes use which attachments. A note's `body` is its exact Markdown source, front matter included, so the cutover can serve it byte for byte. `front_matter` holds a parsed copy of the tags, aliases, type, status and dates, for queries. Each change to a note adds a row to `item_versions`.
+- **What it checks.** After each copy it reads everything back and compares it with the library: each note's path, title and source (by SHA-256), every folder, every note-to-attachment link, and every folder's listing as the database would serve it. `mirror.state` is `InSync` when all of that matches, and `Different` (with counts and up to 20 examples in `mirror.comparison`) when it doesn't. The next run rewrites the copy from the library, so a difference that stays `Different` across runs points at a real mismatch to fix before cutover.
+- **Turning it off.** Set `Database__Mirror=false`. The copy stays in the database, unused.
+- **Not yet copied.** Comments, share links, notifications and devices still live in their files. They move at cutover.
 
 ## Migrations
 

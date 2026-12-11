@@ -5,6 +5,12 @@ using Slate.Lib.Core;
 
 namespace Slate.Lib.Api;
 
+/// <summary>The library at one moment: see <see cref="LibraryStore.Snapshot"/>.</summary>
+public sealed record LibrarySnapshot(Guid LibraryId, string Version, IReadOnlyList<SnapshotNote> Notes, IReadOnlyList<string> Folders);
+
+/// <summary>One note in a <see cref="LibrarySnapshot"/>: its id, path, title and exact Markdown source.</summary>
+public sealed record SnapshotNote(Guid Id, string Path, string Title, string Source);
+
 public sealed partial class LibraryStore
 {
     private readonly LibraryPaths paths;
@@ -206,6 +212,32 @@ public sealed partial class LibraryStore
                 found.Add(new(Path.GetFileName(relative), relative, false, id, Load(relative).Title));
             }
             return [.. found.OrderBy(entry => entry.Path, StringComparer.OrdinalIgnoreCase)];
+        }
+    }
+
+    /// <summary>
+    /// Every note (with its exact source) and every folder, read at one moment under the writer lock, with the library
+    /// version they belong to. The database mirror copies this, then checks the copy against it.
+    /// </summary>
+    public LibrarySnapshot Snapshot()
+    {
+        lock (gate)
+        {
+            var all = notes.Select(pair => { var note = Load(pair.Value); return new SnapshotNote(pair.Key, pair.Value, note.Title, note.Source); })
+                .OrderBy(note => note.Path, StringComparer.Ordinal).ToArray();
+            return new(LibraryId, LibraryVersion, all, [.. DiscoverFolders(paths, "").Order(StringComparer.Ordinal)]);
+        }
+    }
+
+    private static IEnumerable<string> DiscoverFolders(LibraryPaths paths, string relative)
+    {
+        foreach (var full in Directory.EnumerateDirectories(paths.Resolve(relative, true)))
+        {
+            var name = Path.GetFileName(full);
+            if (name.StartsWith('.')) continue;
+            var child = relative.Length == 0 ? name : relative + "/" + name;
+            yield return child;
+            foreach (var nested in DiscoverFolders(paths, child)) yield return nested;
         }
     }
 

@@ -1,0 +1,177 @@
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Slate.Lib.Api;
+using Slate.Lib.Api.Database;
+using Slate.Lib.Core;
+using Xunit;
+
+namespace Slate.Lib.Tests;
+
+/// <summary>Phase 2: the library copied into Postgres and checked. Needs SLATE_TEST_POSTGRES, like <see cref="DatabaseTests"/>.</summary>
+public sealed class MirrorTests
+{
+    private static IReadOnlyList<LibraryEntry> ListAll(LibraryStore library, string folder)
+    {
+        var entries = new List<LibraryEntry>();
+        for (int? page = 0; page is { } current;)
+        {
+            var listing = library.List(folder, current);
+            entries.AddRange(listing.Entries);
+            page = listing.NextPage;
+        }
+        return entries;
+    }
+
+    private static Task<MirrorComparison> Compare(TestDatabase db, LibraryStore library, IReadOnlyList<AssetMetadata>? assets = null) =>
+        LibraryMirror.CompareAsync(db.Source, library.Snapshot(), assets ?? [], folder => ListAll(library, folder));
+
+    [Fact]
+    public async Task TheCopyHoldsEveryNoteExactlyAndEveryFolder()
+    {
+        if (TestDatabase.Server is null) return;
+        await using var db = await TestDatabase.CreateAsync();
+        await DatabaseMigrator.MigrateAsync(db.Source);
+        using var fixture = new TestLibrary();
+        Guid tagged = Guid.NewGuid();
+        fixture.Write("Café/Crème brûlée.md", $"---\nid: {tagged}\ntags: [cooking, french]\nstatus: draft\ncreated: 2026-01-02\n---\n# Crème brûlée\n\nCaramel ☕\r\nwith CRLF kept as stored.\n");
+        var library = new LibraryStore(new LibraryPaths(fixture.Root));
+
+        var first = await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []);
+        Assert.Equal((2, 0, 0), (first.Inserted, first.Updated, first.Deleted));
+        Assert.True((await Compare(db, library)).Matches);
+
+        var source = library.Read(tagged).Markdown;
+        Assert.Equal(source, await db.ScalarAsync<string>($"select body from items where id = '{tagged}'"));
+        Assert.True(await db.ScalarAsync<bool>($"select front_matter -> 'tags' ? 'french' and front_matter ->> 'status' = 'draft' from items where id = '{tagged}'"));
+        Assert.Equal(new DateTime(2026, 1, 2), (await db.ScalarAsync<DateTime>($"select created_at from items where id = '{tagged}'")).Date);
+        Assert.Equal(1L, await db.ScalarAsync<long>($"select count(*) from item_versions where item_id = '{tagged}'"));
+        // Every folder, including an empty one and the ones that only hold other folders.
+        Assert.Equal(["Café", "Empty", "Science", "Science/Databases"], await Folders(db));
+        // The database's own folder listing: subfolders and notes only (ignore.txt is not a note), matched without regard to case.
+        Assert.Equal(["Databases"], (await LibraryMirror.ListFolderAsync(db.Source, "science")).Select(e => e.Name));
+
+        // Running again with nothing changed writes nothing.
+        var again = await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []);
+        Assert.Equal((0, 0, 0), (again.Inserted, again.Updated, again.Deleted));
+        Assert.Equal(1L, await db.ScalarAsync<long>($"select count(*) from item_versions where item_id = '{tagged}'"));
+    }
+
+    [Fact]
+    public async Task EditsRenamesSwapsAndDeletesCarryOver()
+    {
+        if (TestDatabase.Server is null) return;
+        await using var db = await TestDatabase.CreateAsync();
+        await DatabaseMigrator.MigrateAsync(db.Source);
+        using var fixture = new TestLibrary();
+        Guid a = Guid.NewGuid(), b = Guid.NewGuid(), gone = Guid.NewGuid();
+        fixture.Write("Notes/A.md", $"---\nid: {a}\n---\n# A\n");
+        fixture.Write("Notes/B.md", $"---\nid: {b}\n---\n# B\n");
+        fixture.Write("Old/Gone.md", $"---\nid: {gone}\n---\n# Gone\n");
+        var library = new LibraryStore(new LibraryPaths(fixture.Root));
+        await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []);
+
+        // Swap A and B's paths, rename a folder by case only, edit a note, and delete a folder with its note.
+        string Full(string path) => Path.Combine(fixture.Root, path);
+        File.Move(Full("Notes/A.md"), Full("Notes/tmp.md"));
+        File.Move(Full("Notes/B.md"), Full("Notes/A.md"));
+        File.Move(Full("Notes/tmp.md"), Full("Notes/B.md"));
+        Directory.Move(Full("Science"), Full("science-tmp"));
+        Directory.Move(Full("science-tmp"), Full("science"));
+        File.AppendAllText(Full("science/Databases/Note.md"), "\nEdited.");
+        Directory.Delete(Full("Old"), true);
+        library.Refresh();
+
+        var run = await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []);
+        Assert.Equal((0, 3, 1), (run.Inserted, run.Updated, run.Deleted));
+        Assert.True((await Compare(db, library)).Matches);
+        Assert.Equal("Notes/B.md", await db.ScalarAsync<string>($"select path from items where id = '{a}'"));
+        Assert.Equal(2L, await db.ScalarAsync<long>($"select revision from items where id = '{fixture.NoteId}'"));
+        Assert.EndsWith("Edited.", await db.ScalarAsync<string>($"select body from item_versions where item_id = '{fixture.NoteId}' and revision = 2"));
+        Assert.Equal(["Empty", "Notes", "science", "science/Databases"], await Folders(db));
+    }
+
+    [Fact]
+    public async Task TheCheckFindsACopyThatDrifted()
+    {
+        if (TestDatabase.Server is null) return;
+        await using var db = await TestDatabase.CreateAsync();
+        await DatabaseMigrator.MigrateAsync(db.Source);
+        using var fixture = new TestLibrary();
+        var library = new LibraryStore(new LibraryPaths(fixture.Root));
+        await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []);
+
+        await db.ExecuteAsync($"update items set body = body || ' tampered' where id = '{fixture.NoteId}'");
+        await db.ExecuteAsync("delete from folders where path = 'Empty'");
+        await db.ExecuteAsync("insert into items (id, kind, path, title) values (gen_random_uuid(), 'note', 'Stray.md', 'Stray')");
+        var check = await Compare(db, library);
+        Assert.False(check.Matches);
+        Assert.Contains(check.Examples, d => d is { Kind: "different", What: "body", Where: "Science/Databases/Note.md" });
+        Assert.Contains(check.Examples, d => d is { Kind: "missing", What: "folder", Where: "Empty" });
+        Assert.Contains(check.Examples, d => d is { Kind: "extra", What: "note", Where: "Stray.md" });
+        Assert.Contains(check.Examples, d => d is { Kind: "extra", What: "listing entry", Where: "Stray.md" });
+
+        // The next run puts it right.
+        await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []);
+        Assert.True((await Compare(db, library)).Matches);
+    }
+
+    [Fact]
+    public async Task AttachmentsAndTheNotesThatUseThemAreCopied()
+    {
+        if (TestDatabase.Server is null) return;
+        await using var db = await TestDatabase.CreateAsync();
+        await DatabaseMigrator.MigrateAsync(db.Source);
+        using var fixture = new TestLibrary();
+        var picture = new AssetMetadata(Guid.NewGuid(), "diagram.png", "image/png", 68, DateTimeOffset.Parse("2026-03-04T05:06:07+05:30"), new string('a', 64), ".png", true);
+        var unknown = Guid.NewGuid();
+        Guid note = Guid.NewGuid();
+        fixture.Write("Science/Pictures.md", $"---\nid: {note}\n---\n# Pictures\n\n{AssetReferences.ForNote("Science/Pictures.md", picture)}\n\n![gone](asset://{unknown})\n");
+        var library = new LibraryStore(new LibraryPaths(fixture.Root));
+
+        var run = await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), [picture]);
+        Assert.Equal((1, 1), (run.Assets, run.AssetLinks));
+        Assert.Equal(picture.Id, await db.ScalarAsync<Guid>($"select asset_id from item_assets where item_id = '{note}'"));
+        Assert.Equal("diagram.png", await db.ScalarAsync<string>($"select original_filename from assets where id = '{picture.Id}'"));
+        Assert.True((await Compare(db, library, [picture])).Matches);
+
+        // An attachment removed from the catalog goes, and its links with it.
+        await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []);
+        Assert.Equal(0L, await db.ScalarAsync<long>("select count(*) from item_assets"));
+        Assert.Equal(0L, await db.ScalarAsync<long>("select count(*) from assets"));
+    }
+
+    [Fact]
+    public async Task TheServiceCopiesOnceTheDatabaseIsReadyAndReportsAMatch()
+    {
+        if (TestDatabase.Server is null) return;
+        await using var db = await TestDatabase.CreateAsync();
+        using var fixture = new TestLibrary();
+        var library = new LibraryStore(new LibraryPaths(fixture.Root));
+        var assets = new AssetStore(Options.Create(new AssetOptions { RootPath = Path.Combine(fixture.DerivedRoot, "assets") }));
+        await using var database = new SlateDatabase(db.ConnectionString);
+
+        var off = new LibraryMirrorService(database, library, assets, enabled: false, NullLogger<LibraryMirrorService>.Instance);
+        Assert.Equal("Off", off.Status.State);
+
+        var mirror = new LibraryMirrorService(database, library, assets, enabled: true, NullLogger<LibraryMirrorService>.Instance);
+        Assert.Equal("Waiting", mirror.Status.State);
+        var startup = new DatabaseStartupService(database, NullLogger<DatabaseStartupService>.Instance);
+        await startup.StartAsync(CancellationToken.None);
+        await (startup.ExecuteTask ?? Task.CompletedTask);
+
+        var status = await mirror.RunAsync(CancellationToken.None);
+        Assert.Equal("InSync", status.State);
+        Assert.Equal(library.LibraryVersion, status.LibraryVersion);
+        Assert.Equal(1, status.Comparison!.Items);
+        Assert.Equal(4, status.Comparison.Listings); // The root, Empty, Science and Science/Databases.
+    }
+
+    private static async Task<string[]> Folders(TestDatabase db)
+    {
+        var folders = new List<string>();
+        await using var command = db.Source.CreateCommand("select path from folders order by path collate \"C\"");
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync()) folders.Add(reader.GetString(0));
+        return [.. folders];
+    }
+}
