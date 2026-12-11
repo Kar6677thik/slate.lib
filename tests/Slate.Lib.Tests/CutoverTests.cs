@@ -277,6 +277,11 @@ public sealed class CutoverStoreContractTests : IDisposable
             LibraryCutover.Decide("files", unreachable, setup.Paths, files, setup.Assets, null, NullLogger.Instance, TimeSpan.FromSeconds(2)));
         Assert.Contains("served the library last", refused.Message);
 
+        // Nor while the connection string is missing altogether.
+        await using var unset = new SlateDatabase(null);
+        Assert.Contains("not set", Assert.Throws<InvalidOperationException>(() =>
+            LibraryCutover.Decide("files", unset, setup.Paths, new LibraryStore(setup.Paths, null, null, null, setup.Assets), setup.Assets, null, NullLogger.Instance)).Message);
+
         // Once it's back and has brought the files up to date, they serve, and a later start needs no database.
         Assert.False(Boot(setup, "files").ServesDatabase);
         var later = LibraryCutover.Decide("files", unreachable, setup.Paths, new LibraryStore(setup.Paths, null, null, null, setup.Assets), setup.Assets, null,

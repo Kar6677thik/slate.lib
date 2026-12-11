@@ -97,15 +97,19 @@ public static class LibraryCutover
         if (wanted is not (LibraryServing.Files or LibraryServing.Database))
             throw new InvalidOperationException("Library:Store must be files or database.");
         LibraryServing ServeFiles(string? detail = null) => new() { Store = LibraryServing.Files, Library = files, Detail = detail };
-        if (database.Source is not { } source)
-        {
-            if (wanted == LibraryServing.Database) throw new InvalidOperationException("Library:Store is database, but Database:ConnectionString is not set.");
-            return ServeFiles();
-        }
-
         // Beside the library, never in Git: the database served it when last known. Without the database to say otherwise,
         // the files can't be trusted to hold its latest changes.
         var serves = Path.Combine(paths.Root, ".slate", "database-serves");
+        if (database.Source is not { } source)
+        {
+            if (wanted == LibraryServing.Database) throw new InvalidOperationException("Library:Store is database, but Database:ConnectionString is not set.");
+            // A connection string that went missing (a Secret not mounted, say) mustn't hand the library to stale files.
+            if (File.Exists(serves))
+                throw new InvalidOperationException("The library database served the library last, but Database:ConnectionString is not set, so the files " +
+                    "can't be brought up to date from it and can't serve yet. Set the connection string; switching back to the files then runs as usual.");
+            return ServeFiles();
+        }
+
         string? stored;
         bool hadBulk;
         try { (stored, hadBulk) = Recorded(source, files.LibraryId, patience ?? (wanted == LibraryServing.Database ? TimeSpan.FromMinutes(2) : TimeSpan.FromSeconds(10))); }
