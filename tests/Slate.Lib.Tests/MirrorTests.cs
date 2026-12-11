@@ -163,7 +163,7 @@ public sealed class MirrorTests
         var off = new LibraryMirrorService(database, library, assets, enabled: false, NullLogger<LibraryMirrorService>.Instance);
         Assert.Equal("Off", off.Status.State);
 
-        var mirror = new LibraryMirrorService(database, library, assets, enabled: true, NullLogger<LibraryMirrorService>.Instance);
+        var mirror = new LibraryMirrorService(database, library, assets, enabled: true, NullLogger<LibraryMirrorService>.Instance, new LibraryPaths(fixture.Root));
         Assert.Equal("Waiting", mirror.Status.State);
         var startup = new DatabaseStartupService(database, NullLogger<DatabaseStartupService>.Instance);
         await startup.StartAsync(CancellationToken.None);
@@ -174,6 +174,45 @@ public sealed class MirrorTests
         Assert.Equal(library.LibraryVersion, status.LibraryVersion);
         Assert.Equal(1, status.Comparison!.Items);
         Assert.Equal(4, status.Comparison.Listings); // The root, Empty, Science and Science/Databases.
+        // Read back through the database store too: the note by id and by path, and one page of each of the 4 folders.
+        Assert.Equal(6, status.Comparison.Reads);
+    }
+
+    [Fact]
+    public async Task ReadsThroughTheDatabaseStoreAreComparedWithTheFiles()
+    {
+        if (TestDatabase.Server is null) return;
+        await using var db = await TestDatabase.CreateAsync();
+        await DatabaseMigrator.MigrateAsync(db.Source);
+        using var fixture = new TestLibrary();
+        var paths = new LibraryPaths(fixture.Root);
+        var library = new LibraryStore(paths);
+        await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []);
+        var store = new DatabaseLibraryStore(db.Source, paths, library, () => { });
+        var (reads, differences) = LibraryMirror.CompareReads(library, store, library.Snapshot());
+        Assert.Equal(6, reads);
+        Assert.Empty(differences);
+
+        // A copy that drifted shows up in what a reader would get.
+        await db.ExecuteAsync($"update items set title = 'Wrong' where id = '{fixture.NoteId}'");
+        (_, differences) = LibraryMirror.CompareReads(library, store, library.Snapshot());
+        Assert.Contains(new MirrorDifference("different", "read: note", "Science/Databases/Note.md"), differences);
+        Assert.Contains(differences, d => d.What == "read: listing page 0" && d.Where == "Science/Databases");
+        await db.ExecuteAsync($"delete from items where id = '{fixture.NoteId}'");
+        (_, differences) = LibraryMirror.CompareReads(library, store, library.Snapshot());
+        Assert.Contains(new MirrorDifference("different", "read: note (FileNotFoundException)", "Science/Databases/Note.md"), differences);
+
+        // Paging follows the files' pages even when the database can't answer one: both pages of a 101-note folder are reported.
+        for (var i = 0; i < 101; i++) fixture.Write($"Paging/n{i:D3}.md", $"---\nid: {Guid.NewGuid()}\n---\n# {i}\n");
+        library.Refresh();
+        await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []);
+        await db.ExecuteAsync("delete from folders where path = 'Paging'");
+        (_, differences) = LibraryMirror.CompareReads(library, store, library.Snapshot());
+        Assert.Contains(new MirrorDifference("different", "read: listing page 0 (DirectoryNotFoundException)", "Paging"), differences);
+        Assert.Contains(new MirrorDifference("different", "read: listing page 1 (DirectoryNotFoundException)", "Paging"), differences);
+
+        // A cancelled check stops instead of reading on.
+        Assert.Throws<OperationCanceledException>(() => LibraryMirror.CompareReads(library, store, library.Snapshot(), new CancellationToken(true)));
     }
 
     private static async Task<string[]> Folders(TestDatabase db)

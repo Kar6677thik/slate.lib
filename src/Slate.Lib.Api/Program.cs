@@ -138,7 +138,7 @@ builder.Services.AddHostedService<Slate.Lib.Api.Database.DatabaseStartupService>
 var mirrorEnabled = !string.Equals(builder.Configuration["Database:Mirror"], "false", StringComparison.OrdinalIgnoreCase);
 builder.Services.AddSingleton(provider => new Slate.Lib.Api.Database.LibraryMirrorService(
     provider.GetRequiredService<Slate.Lib.Api.Database.SlateDatabase>(), provider.GetRequiredService<ILibraryStore>(), provider.GetRequiredService<AssetStore>(),
-    mirrorEnabled, provider.GetRequiredService<ILogger<Slate.Lib.Api.Database.LibraryMirrorService>>()));
+    mirrorEnabled, provider.GetRequiredService<ILogger<Slate.Lib.Api.Database.LibraryMirrorService>>(), provider.GetRequiredService<LibraryPaths>()));
 builder.Services.AddHostedService(provider => provider.GetRequiredService<Slate.Lib.Api.Database.LibraryMirrorService>());
 builder.Services.Configure<ForwardedHeadersOptions>(options =>
 {

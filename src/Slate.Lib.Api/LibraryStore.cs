@@ -155,7 +155,7 @@ public sealed partial class LibraryStore : ILibraryStore
         return entry;
     }
 
-    private static string Revision(Guid id, string relative, string source)
+    internal static string Revision(Guid id, string relative, string source)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         foreach (var part in new[] { id.ToString("D"), relative, source })
