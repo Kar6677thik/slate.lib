@@ -18,8 +18,10 @@ public abstract class LibraryStoreContract
     protected abstract ILibraryStore Open(TestLibrary fixture);
 
     /// <summary>
-    /// Whether this store can follow <see cref="LibraryStore.PathComparison"/> here. The file store can't on a volume
-    /// whose own case rules differ from the platform's (a case-insensitive macOS volume answers wrong-case paths).
+    /// Whether this store can follow <see cref="LibraryStore.PathComparison"/> here. The contract is exact-case lookups
+    /// off Windows, and the database store always meets it. The file store can be no stricter than the volume it reads, so
+    /// on a case-insensitive volume off Windows (macOS's default) it answers wrong-case paths, and the case check doesn't
+    /// apply to it there. Production runs on a case-sensitive Linux volume, where the check runs, as it does in CI.
     /// </summary>
     protected virtual bool CaseFollowsPlatform(TestLibrary fixture) => true;
 
@@ -303,7 +305,7 @@ public abstract class LibraryStoreContract
         // An operation ID is used once.
         Assert.Throws<LibraryConflictException>(() => store.PreviewBulk(new(preview.OperationId, "move", ["Science/Other.md"], "Empty")));
 
-        Assert.ThrowsAny<Exception>(() => store.ApplyBulk(new(preview.OperationId, "not the fingerprint")));
+        Assert.Throws<LibraryPreconditionException>(() => store.ApplyBulk(new(preview.OperationId, "not the fingerprint")));
         var applied = store.ApplyBulk(new(preview.OperationId, preview.Fingerprint));
         Assert.Equal("completed", applied.State);
         Assert.Equal("Empty/Note.md", store.Read(fixture.NoteId).Path);
