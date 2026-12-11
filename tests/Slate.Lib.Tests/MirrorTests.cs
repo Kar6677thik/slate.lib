@@ -216,6 +216,13 @@ public sealed class MirrorTests
         Assert.Equal((1, 0, 1), (check.Missing, check.Extra, check.Different));
         Assert.Contains(check.Examples, d => d is { Kind: "missing", What: "listing entry", Where: "Other.md" });
 
+        // A NUL that only appears once YAML is decoded (an escape in the front matter) is dropped from the parsed copy.
+        Guid escaped = Guid.NewGuid();
+        fixture.Write("Escaped.md", $"---\nid: {escaped}\ntags: [\"a\\0b\"]\n---\n# Escaped\n");
+        library.Refresh();
+        await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), [picture]);
+        Assert.True(await db.ScalarAsync<bool>($"select front_matter -> 'tags' ? 'ab' from items where id = '{escaped}'"));
+
         // Slate itself refuses to save one, but still renames a note that already has one, without failing halfway.
         var note = library.Read(fixture.NoteId);
         Assert.Throws<InvalidDataException>(() => library.Update(note.Id, new(note.Markdown + "\0", note.Revision)));

@@ -250,11 +250,14 @@ public static class LibraryMirror
         NoteDocument parsed;
         try { parsed = NoteDocument.Parse(note.Source, note.Path); }
         catch (Exception exception) when (exception is InvalidDataException or ArgumentException or FormatException) { return ("{}", now, now); }
+        // YAML escapes can decode to a NUL (tags: ["\0"]) even when the source has none, and Postgres JSON can't hold one.
+        // This is only a copy for queries (the body keeps the source exactly), so NULs are dropped from it.
+        static string Clean(string value) => value.Replace("\0", "", StringComparison.Ordinal);
         var fields = new Dictionary<string, object>();
-        if (parsed.Tags.Count > 0) fields["tags"] = parsed.Tags;
-        if (parsed.Aliases.Count > 0) fields["aliases"] = parsed.Aliases;
-        if (parsed.Type is { } type) fields["type"] = type;
-        if (parsed.Status is { } status) fields["status"] = status;
+        if (parsed.Tags.Count > 0) fields["tags"] = parsed.Tags.Select(Clean).ToArray();
+        if (parsed.Aliases.Count > 0) fields["aliases"] = parsed.Aliases.Select(Clean).ToArray();
+        if (parsed.Type is { } type) fields["type"] = Clean(type);
+        if (parsed.Status is { } status) fields["status"] = Clean(status);
         if (parsed.Created is { } created) fields["created"] = created;
         if (parsed.Modified is { } modified) fields["updated"] = modified;
         var createdAt = (parsed.Created ?? now).ToUniversalTime();
