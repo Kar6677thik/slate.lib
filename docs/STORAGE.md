@@ -64,7 +64,7 @@ How it's kept safe:
 
 The work lands in small pull requests, each safe to deploy alone:
 1. The `ILibraryStore` seam (done).
-2. A contract test suite that runs against the file store, and later against both.
+2. A contract test suite (`tests/Slate.Lib.Tests/LibraryStoreContract.cs`) that runs against the file store now, and against both later (done).
 3. A schema change: deleting a note keeps its versions, comments and shares (they come back on recovery); folder shares fit the `shares` table; tables for bulk operations and replay receipts; the library records which store is serving.
 4. Database reads, compared against file reads in production before anything depends on them.
 5. Database writes.
