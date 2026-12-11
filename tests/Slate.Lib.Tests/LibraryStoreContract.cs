@@ -278,6 +278,13 @@ public abstract class LibraryStoreContract
         heard.Clear();
         store.Delete(new("Empty", false));
         Assert.Contains(("Empty", true), heard);
+
+        // A listener that can't do its part (a share link it couldn't close) stops the change.
+        store.FoldersChanged += folder => { if (folder == "Science/Data") throw new InvalidOperationException("Can't close its links."); };
+        Assert.Throws<InvalidOperationException>(() => store.Rename(new("Science/Data", "Other")));
+        Assert.Throws<InvalidOperationException>(() => store.Delete(new("Science/Data", true)));
+        Assert.True(store.FolderExists("Science/Data"));
+        Assert.Equal("Science/Data/Note.md", store.Read(fixture.NoteId).Path);
     }
 
     [Fact]
@@ -309,6 +316,7 @@ public abstract class LibraryStoreContract
 
         Assert.Throws<LibraryPreconditionException>(() => store.ApplyBulk(new(preview.OperationId, "not the fingerprint")));
         Assert.Equal(("Science/Databases/Note.md", "Science/Other.md"), (store.Read(fixture.NoteId).Path, store.Read(other.Id).Path));
+        Assert.Equal("prepared", store.BulkStatus(preview.OperationId).State);
         var applied = store.ApplyBulk(new(preview.OperationId, preview.Fingerprint));
         Assert.Equal("completed", applied.State);
         Assert.Equal("Empty/Note.md", store.Read(fixture.NoteId).Path);
