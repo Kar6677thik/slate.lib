@@ -65,6 +65,28 @@ These tools require `slate.write`; `create_folder` is listed in organization bec
 
 Successful mutations send a bounded best-effort event to existing intelligence. Event failure never rolls back a committed canonical write and never triggers a full paid rebuild.
 
+## Spreadsheets
+
+A spreadsheet is a ```` ```sheet ```` block in a note's Markdown: its cells as CSV, where a cell is a number, `TRUE`/`FALSE`, text (a leading `'` keeps text that looks like a number), or a formula starting with `=`. `` ```sheet header `` makes the first row the column names. The web app shows the block as an editable grid; these tools read and change it without rewriting the note by hand. Formulas follow Excel: `+ - * / ^ & %`, comparisons, `A1`, `$A$1` and `A1:B9` references, and `SUM`, `AVERAGE`, `MIN`, `MAX`, `MEDIAN`, `COUNT`, `COUNTA`, `PRODUCT`, `IF`, `IFERROR`, `AND`, `OR`, `NOT`, `ROUND`, `ROUNDUP`, `ROUNDDOWN`, `ABS`, `SQRT`, `MOD`, `CONCAT`, `LEN`, `UPPER`, `LOWER`, `TRIM`, `LEFT`, `RIGHT`, `COUNTIF` and `SUMIF`. Errors read as `#DIV/0!`, `#VALUE!`, `#REF!`, `#NAME?`, `#NUM!`, `#CIRC!` (a cycle) and `#ERROR!` (a formula that can't be read). A sheet holds at most 1,000 rows and 100 columns.
+
+| Tool | Scope | Purpose | Inputs and limits | Example arguments |
+|---|---|---|---|---|
+| `read_sheet` | `slate.read` | Read a note's sheet: every non-empty cell's address, input and computed value, and its CSV. | `noteId`; `sheet` picks the block (0 is the first). | `{"noteId":"00000000-0000-0000-0000-000000000001"}` |
+| `create_sheet` | `slate.write` | Create a spreadsheet note (`type: sheet`). | `folderPath`, `name`, optional `title`, `csv`, `header` (default true) and Markdown `description`. | `{"folderPath":"Finance","name":"Budget","csv":"Item,Cost\nRent,1200"}` |
+| `update_sheet_cells` | `slate.write` | Set cells by address; an empty string clears one. | `noteId`, `revision`, `cells` (1–5,000), `sheet`. Fails with `stale_revision` if the note changed. | `{"noteId":"…","revision":"…","cells":{"B4":"=SUM(B2:B3)"}}` |
+| `append_sheet_rows` | `slate.write` | Add rows under the last non-empty row. | `noteId`, `revision`, `rows` (lists of inputs from column A, up to 1,000), `sheet`. | `{"noteId":"…","revision":"…","rows":[["Travel","500"]]}` |
+
+Each returns the sheet as it now stands, with the note's new revision.
+
+## Images and files
+
+A file note is a note whose body is an uploaded file (`type: image` for an image, otherwise `type: file`); any note can also carry files. Files go into the library's assets and the note links them, so images show inline and other files as download links. Content is base64, at most 8 MB a file.
+
+| Tool | Scope | Purpose | Inputs and limits | Example arguments |
+|---|---|---|---|---|
+| `create_file_note` | `slate.write` | Create a note that is an uploaded file. | `folderPath`, `name`, `filename`, `contentBase64`, optional `contentType`, `title` and Markdown `description`. | `{"folderPath":"Photos","name":"Whiteboard","filename":"board.png","contentBase64":"…"}` |
+| `attach_file` | `slate.write` | Upload a file and add it to the end of a note. | `noteId`, `revision`, `filename`, `contentBase64`, optional `contentType` and Markdown `caption`. Fails with `stale_revision` if the note changed. | `{"noteId":"…","revision":"…","filename":"data.csv","contentBase64":"…"}` |
+
 ## Reader comments
 
 The owner leaves questions on passages or whole notes while reading; agents answer them. See `COMMENTS.md` for the storage and anchoring design. Reading requires `slate.read`; replying requires `slate.write` and `Mcp:EnableWrites=true`. Agent comments are always stored with author kind `agent`; the owner decides when a thread is resolved.

@@ -171,6 +171,8 @@ builder.Services.AddMcpServer()
     .WithTools<IntelligenceTools>()
     .WithTools<LearningTools>()
     .WithTools<CommentTools>()
+    .WithTools<SheetTools>()
+    .WithTools<FileTools>()
     .WithPrompts<LibraryPrompts>();
 
 builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 1024 * 1024);

@@ -424,6 +424,15 @@ export function NoteWorkbench({ note }: { note: Note }) {
     change(next);
     if (clean) setPendingQuickSave(true);
   };
+  // A sheet edited in the reader replaces its block, and saves like a ticked task.
+  const editBlock = (start: number, end: number, text: string) => {
+    if (preview !== source || saving || !checked || recovery) return;
+    const next = source.slice(0, start) + text + source.slice(end);
+    if (next === source) return;
+    const clean = !dirty;
+    change(next);
+    if (clean) setPendingQuickSave(true);
+  };
   const words = source.trim().split(/\s+/).filter(Boolean).length;
   const folders = note.path.split("/").slice(0, -1);
   // About 230 words a minute for considered reading; never "0 min".
@@ -662,6 +671,7 @@ export function NoteWorkbench({ note }: { note: Note }) {
                 title={note.title}
                 path={note.path}
                 onToggleTask={toggleTask}
+                onEditBlock={editBlock}
               />
               <ReaderComments
                 root={readerRoot}

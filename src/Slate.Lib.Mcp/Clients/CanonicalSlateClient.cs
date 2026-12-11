@@ -55,6 +55,23 @@ public sealed class CanonicalSlateClient(HttpClient http, IOptions<SlateMcpOptio
         await Send<CommentThreadView>(HttpMethod.Post, $"v1/notes/{noteId:D}/comments/{threadId:D}/status", new CommentThreadStatusRequest(status), null, token);
     public async Task<LibraryMutation> Delete(DeleteItemRequest request, CancellationToken token) => await Send<LibraryMutation>(HttpMethod.Post, "v1/library/delete", request, null, token);
 
+    /// <summary>Uploads a file as a library asset (the API checks its hash and works out its type).</summary>
+    public async Task<AssetMetadata> Upload(string filename, string? contentType, byte[] bytes, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(token)) throw new SlateUpstreamException(503, "canonical_auth_missing", "The MCP server has no canonical Slate device token.");
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"v1/assets?id={Guid.NewGuid():D}&filename={Uri.EscapeDataString(filename)}");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        request.Headers.TryAddWithoutValidation("X-Forwarded-Proto", "https");
+        request.Headers.TryAddWithoutValidation("X-Slate-Sha256", Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)));
+        request.Content = new ByteArrayContent(bytes);
+        request.Content.Headers.ContentType = new MediaTypeHeaderValue(string.IsNullOrWhiteSpace(contentType) ? "application/octet-stream" : contentType.Trim());
+        using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        var body = await BoundedHttpContent.ReadAsync(response.Content, settings.MaximumResponseBytes, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.RequestEntityTooLarge) throw new SlateUpstreamException(413, "file_too_large", "The file is larger than the library accepts.");
+        if (!response.IsSuccessStatusCode) throw ToException(response.StatusCode);
+        return JsonSerializer.Deserialize<AssetMetadata>(body, Json) ?? throw new SlateUpstreamException(502, "empty_upstream_response", "The canonical Slate API returned an empty response.", true);
+    }
+
     private async Task<T> Get<T>(string path, CancellationToken cancellationToken) => await Send<T>(HttpMethod.Get, path, null, null, cancellationToken);
 
     /// <param name="actor">Optional agent name recorded on the owner's notification for this change.</param>

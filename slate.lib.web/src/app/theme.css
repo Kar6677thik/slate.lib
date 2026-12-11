@@ -575,3 +575,120 @@ kbd {
   .search-trigger kbd, .search-trigger-label { display: none; }
   .app-shell .workspace-topbar .document-tab { min-width: 96px; }
 }
+
+/* Sheets: a ```sheet block shown as a grid (components/reader/sheet.tsx). */
+.markdown .sheet-block {
+  margin: 1.25rem 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-raised);
+  font-family: var(--font-ui);
+  font-size: 0.875rem;
+  overflow: hidden;
+}
+.sheet-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.25rem 0.375rem 0.25rem 0.625rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.sheet-address {
+  min-width: 3.25rem;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+.sheet-formula {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+input.sheet-formula {
+  padding: 0.25rem 0.375rem;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+  outline: none;
+}
+.sheet-scroll {
+  overflow: auto;
+  max-height: 32rem;
+}
+.markdown .sheet-grid {
+  margin: 0;
+  border-collapse: separate;
+  border-spacing: 0;
+  width: max-content;
+  min-width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+.markdown .sheet-grid th,
+.markdown .sheet-grid td {
+  min-width: 6.5rem;
+  max-width: 18rem;
+  height: 1.875rem;
+  padding: 0.25rem 0.5rem;
+  border: 0;
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  vertical-align: middle;
+}
+.markdown .sheet-grid .sheet-column,
+.markdown .sheet-grid .sheet-row,
+.markdown .sheet-grid .sheet-corner {
+  min-width: 2.5rem;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 500;
+  text-align: center;
+  position: sticky;
+}
+.markdown .sheet-grid thead .sheet-column,
+.markdown .sheet-grid .sheet-corner {
+  top: 0;
+  z-index: 2;
+}
+.markdown .sheet-grid .sheet-row {
+  left: 0;
+  z-index: 1;
+}
+.markdown .sheet-grid .sheet-corner {
+  left: 0;
+  z-index: 3;
+}
+.markdown .sheet-grid .sheet-header-row .sheet-cell {
+  font-weight: 600;
+  background: var(--surface-sunken);
+}
+.markdown .sheet-grid .sheet-cell {
+  cursor: cell;
+  outline: none;
+}
+.markdown .sheet-grid .sheet-cell.number {
+  text-align: right;
+}
+.markdown .sheet-grid .sheet-cell.boolean {
+  text-align: center;
+}
+.markdown .sheet-grid .sheet-cell.error {
+  color: var(--danger);
+}
+.markdown .sheet-grid .sheet-cell.selected {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.sheet-invalid {
+  padding: 0.75rem 1rem;
+  color: var(--muted);
+}

@@ -146,6 +146,9 @@ public sealed partial class AssetStore
         return normalized switch
         {
             "text/plain" => ("text/plain", ".txt", false),
+            "text/csv" => ("text/csv", ".csv", false),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => (normalized, ".xlsx", false),
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation" => (normalized, ".pptx", false),
             "application/zip" => ("application/zip", ".zip", false),
             "application/json" => ("application/json", ".json", false),
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => (normalized, ".docx", false),
