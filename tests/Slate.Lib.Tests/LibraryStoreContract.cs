@@ -513,29 +513,51 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
     }
 
     [Fact]
-    public void AChangeTheFilesCantTakeStillStandsAndIsCounted()
+    public void AChangeTheFilesCantTakeIsRefusedFirstOrCounted()
     {
         if (Unavailable) return;
         using var fixture = new TestLibrary();
         var (store, files, _) = OpenBoth(fixture);
-        // Something on disk the database doesn't know about blocks the move there.
+        // Something on disk the database doesn't know about is in the way. The move is refused before anything changes,
+        // as the file store refuses it, so no folder link is closed for it.
         fixture.Write("Empty/Databases/stray.txt", "in the way");
-        var moved = store.Move(new("Science/Databases", "Empty"));
-        Assert.Equal(new LibraryMutation("Empty/Databases", true), moved);
-        Assert.Equal("Empty/Databases/Note.md", store.Read(fixture.NoteId).Path);
-        Assert.Equal(1, store.ExportFailures);
-        // The file store still serves what's on disk, not a half-made change.
-        Assert.Equal("Science/Databases/Note.md", files.Read(fixture.NoteId).Path);
+        var heard = new List<string>();
+        store.FoldersChanged += folder => { if (folder is not null) heard.Add(folder); };
+        Assert.Throws<LibraryConflictException>(() => store.Move(new("Science/Databases", "Empty")));
+        Assert.Empty(heard);
+        Assert.Equal("Science/Databases/Note.md", store.Read(fixture.NoteId).Path);
 
-        // A later change never writes over, or deletes, a different note that an earlier failure left on disk.
-        store.CreateFolder(new("Science", "Databases"));
+        // The files can still fall behind (here, a move undone on disk behind both stores' backs). A change then still
+        // stands and is counted, and never writes over, moves or deletes a different note than the database expects.
+        store.Move(new("Science/Databases/Note.md", "Empty"));
+        File.Move(Path.Combine(fixture.Root, "Empty", "Note.md"), Path.Combine(fixture.Root, "Science", "Databases", "Note.md"));
+        files.Refresh();
         var other = store.CreateNote(new("Science/Databases", "Note"));
-        Assert.Equal(2, store.ExportFailures);
-        Assert.Equal(fixture.NoteId, files.ReadPath("Science/Databases/Note.md").Id);
-        store.Delete(new("Empty/Databases/Note.md", false));
-        Assert.Equal(3, store.ExportFailures);
-        Assert.True(files.ContainsNote(fixture.NoteId));
+        Assert.Equal(1, store.ExportFailures);
         Assert.Equal(other, store.Read(other.Id));
+        Assert.Equal(fixture.NoteId, files.ReadPath("Science/Databases/Note.md").Id);
+        store.Delete(new("Empty/Note.md", false));
+        Assert.Equal(2, store.ExportFailures);
+        store.Delete(new("Science/Databases", true));
+        Assert.Equal(3, store.ExportFailures);
+        Assert.False(store.ContainsNote(other.Id));
+        Assert.Equal("Science/Databases/Note.md", files.Read(fixture.NoteId).Path);
+    }
+
+    [Fact]
+    public void ASaveThatWouldGrowANoteOverTheLimitIsRefused()
+    {
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var id = Guid.NewGuid();
+        var full = $"---\nid: {id}\n---\n";
+        full += new string('x', NoteDocument.MaxBytes - full.Length - 1) + "\n";
+        fixture.Write("Empty/A.md", full);
+        var (store, _, _) = OpenBoth(fixture);
+        // Renaming adds the old name as an alias, which would take it over 2 MiB.
+        Assert.Throws<InvalidDataException>(() => store.Rename(new("Empty/A.md", "B")));
+        Assert.Equal("Empty/A.md", store.Read(id).Path);
+        Assert.Equal(0, store.ExportFailures);
     }
 
     [Fact]

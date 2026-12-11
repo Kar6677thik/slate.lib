@@ -289,6 +289,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         var path = Join(Parent(item.Path), name);
         // Changing only the case keeps the name, where case doesn't matter; elsewhere it clashes with the name itself.
         if (!LibraryStore.CaseOnlyChange(item.Path, path)) tx.EnsureAvailable(path);
+        files.EnsureFreeOnDisk(item.Path, path);
         if (item.IsDirectory)
         {
             var subtree = Subtree(tx, item.Path, path);
@@ -315,6 +316,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         paths.Resolve(target);
         var path = Join(destination, Path.GetFileName(item.Path));
         if (!LibraryStore.CaseOnlyChange(item.Path, path)) tx.EnsureAvailable(path);
+        files.EnsureFreeOnDisk(item.Path, path);
         if (item.IsDirectory)
         {
             var subtree = Subtree(tx, item.Path, path);
@@ -336,6 +338,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         var target = Join(request.DestinationFolderPath, candidate);
         paths.Resolve(target);
         var path = Join(destination, candidate);
+        files.EnsureFreeOnDisk(null, path);
         if (!item.IsDirectory)
         {
             var id = Guid.NewGuid();
@@ -379,6 +382,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
             // confirmation before it goes with its folder.
             if (item.IsDirectory && !request.Recursive && (count > 1 || files.HoldsAnything(item.Path)))
                 throw new LibraryConflictException("The folder is not empty; recursive confirmation is required.");
+            var holds = item.IsDirectory ? tx.NotesUnder(item.Path).Select(note => note.Id).ToArray() : null;
             if (item.IsDirectory)
             {
                 files.AnnounceFolderGone(request.Path);
@@ -387,7 +391,8 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
             }
             // Its versions, comment threads and share links stay (migration 0003), for recovery.
             else tx.Execute("delete from items where id = @id", ("id", item.Note!.Id));
-            return (new LibraryMutation(request.Path, item.IsDirectory, null, count), (IReadOnlyList<FileChange>)[new FileChange.DeleteItem(item.Path, item.Note?.Id, request.Recursive)]);
+            return (new LibraryMutation(request.Path, item.IsDirectory, null, count),
+                (IReadOnlyList<FileChange>)[new FileChange.DeleteItem(item.Path, item.Note?.Id, request.Recursive, holds)]);
         });
     }
 
@@ -458,6 +463,11 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         return new(note.Path, false, note);
     }
 
+    private static void CheckSize(string markdown)
+    {
+        if (Utf8.GetByteCount(markdown) > NoteDocument.MaxBytes) throw new InvalidDataException("Markdown note exceeds 2 MiB.");
+    }
+
     private static IReadOnlyList<FileChange> MoveNote(Guid id, string from, string to, string before, string after) =>
         before == after ? [new FileChange.MoveItem(from, to, id)] : [new FileChange.MoveItem(from, to, id), new FileChange.WriteNote(id, to, after)];
 
@@ -471,7 +481,13 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     {
         var subtree = new FolderTree(tx.FoldersFrom(from), tx.NotesUnder(from));
         foreach (var folder in subtree.Folders) paths.Resolve(to + folder[from.Length..]);
-        foreach (var note in subtree.Notes) paths.Resolve(to + note.Path[from.Length..]);
+        foreach (var note in subtree.Notes)
+        {
+            var path = to + note.Path[from.Length..];
+            paths.Resolve(path);
+            // Links to attachments are rewritten for the new place, which can make a note longer.
+            CheckSize(LibraryStore.RewriteAssetReferences(note.Markdown, note.Path, path));
+        }
         return subtree;
     }
 
@@ -481,7 +497,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     {
         tx.Execute("update folders set path = @to || substr(path, length(@from) + 1) where path = @from or starts_with(path, @prefix)",
             ("to", to), ("from", from), ("prefix", from + "/"));
-        var changes = new List<FileChange> { new FileChange.MoveItem(from, to, null) };
+        var changes = new List<FileChange> { new FileChange.MoveItem(from, to, null, [.. subtree.Notes.Select(note => note.Id)]) };
         foreach (var note in subtree.Notes)
         {
             var path = to + note.Path[from.Length..];
@@ -594,6 +610,8 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         /// </summary>
         public LibraryNote Save(Guid id, string path, string markdown)
         {
+            // Every save, including one a rename (an alias) or a move (attachment links) made longer, keeps to the limit.
+            CheckSize(markdown);
             var title = LibraryMirror.Clean(NoteDocument.Parse(markdown, path).Title);
             var (frontMatter, created, updated) = LibraryMirror.Describe(new SnapshotNote(id, path, title, markdown));
             var revision = Rows("""
@@ -626,7 +644,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
             {
                 AssetMetadata asset;
                 try { asset = assets.ReadMetadata(assetId); }
-                catch (Exception exception) when (exception is IOException or InvalidDataException or ArgumentException or System.Text.Json.JsonException) { continue; }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException or System.Text.Json.JsonException) { continue; }
                 Execute("""
                     insert into assets (id, original_filename, content_type, byte_size, sha256, extension, inline_image, created_at)
                     values (@id, @name, @type, @size, @hash, @extension, @inline, @created)
