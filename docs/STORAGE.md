@@ -66,14 +66,27 @@ The work lands in small pull requests, each safe to deploy alone:
 1. The `ILibraryStore` seam (done).
 2. A contract test suite (`tests/Slate.Lib.Tests/LibraryStoreContract.cs`) that runs against the file store now, and against both later (done).
 3. A schema change (migration 0003): deleting a note keeps its versions, comment threads and share links, since a deleted note can be recovered; the library records which store serves it, and the copy from the files stops once that's the database (done). The table changes comments, shares, bulk operations and replay need come with those steps.
-4. Database reads (`DatabaseLibraryStore`), compared against file reads in production after every copy, and passing the contract suite (done). Changes still go through the file store for now.
-5. Database writes.
-6. Bulk operations and replay.
-7. The write-through export and its verifier.
+4. Database reads (`DatabaseLibraryStore`), compared against file reads in production after every copy, and passing the contract suite (done).
+5. Database writes, written through to the files (done). See "Database writes" below.
+6. Bulk operations, replay, the note workflows (answering a question, appending a capture, wiki export, link repair) and attachment cleanup.
+7. The export's verifier: it compares the files with the database every few seconds and rewrites any that differ.
 8. Comments.
 9. The switch itself, with the checks above and switching back. Then production switches.
 10. Shares and notifications.
 11. Git history into `item_versions`.
+
+### Database writes (step 5)
+
+The database store creates, saves, captures, renames, moves, copies and deletes notes and folders itself, and makes daily notes. Nothing in production uses it until the switch (step 9); the contract suite runs it against every behaviour the file store has.
+
+- **One transaction per change.** It makes the same checks as the file store, in the same order, so a refused change fails with the same error. It takes the file store's writer lock and the copy's advisory lock, so changes stay in order and a copy from the files never runs halfway through one.
+- **Versions.** Every save writes a row to `item_versions` (`saved_by` is `slate`; the copy's rows say `mirror`), including a move or rename, since the path is part of a note's revision.
+- **Checked before anything changes.** Size, NUL characters, names, clashes, and every path a folder's contents would have at its new place (the 220-character limit) are checked before the transaction writes anything or folder listeners (share links) hear of it.
+- **Written through.** Once the change commits, the same change is made to the Markdown files (`LibraryStore.Export`), and the file store rereads, reindexes and marks it for Git as if it had made it. So search, links, snapshots and Git history follow the database. Each step names the note it expects; a file that holds a different note (one an earlier failure left behind) is never overwritten, moved or deleted. If writing the files fails, the change still stands, the file store rereads the disk so it serves what's really there, and `DatabaseLibraryStore.ExportFailures` counts it; the verifier (step 7) will bring the files back in line. Until it does, that change isn't in Git, so Git restore can't see it; the database keeps its versions, and restoring from `item_versions` comes with step 11.
+- **Deleted ids.** A deleted note's versions, comment threads and share links stay under its id, so creating a note with that id is refused, and so is a capture retried after its note was deleted. Recovering a deleted note (`Recover`, which Git restore's "recover" uses) may take it back, and the note's versions carry on from where they stopped.
+- **Attachments.** Uploads go to the asset store, not the database. When a saved note uses an attachment, its details are recorded in `assets` with the note's link, since after the switch no copy fills them in.
+- **Where the two stores differ.** The database holds only notes and folders. So a folder copies whole even when its directory holds other files (the file store refuses those), and the item count a folder delete reports counts only notes and folders. A delete still needs recursive confirmation when the folder's directory holds anything at all, and without it, the files are never deleted recursively.
+- **Not yet.** Bulk operations, replay, the note workflows and attachment cleanup still go through the file store, and the database copies the result; they move in step 6.
 
 ## Migrations
 
@@ -92,7 +105,7 @@ The work lands in small pull requests, each safe to deploy alone:
   - `revision`, `created_at` and `updated_at`.
   - `search` is a generated full-text vector: the title has weight A, the body weight C. Postgres caps one at 1 MB, so for a note whose full vector would be larger, `slate_search_vector` (migration 0002) indexes the title and the first 100,000 characters of the body instead.
   - Indexes: full text (GIN), title trigrams for fuzzy matching, a tag index on `front_matter->'tags'`, and `updated_at`.
-- **`item_versions`** keeps earlier revisions of an item. Deleting the item keeps them (migration 0003), and the same goes for its comment threads and share links, so a recovered note gets them back. A note that comes back numbers its revisions on from the ones it kept.
+- **`item_versions`** keeps earlier revisions of an item, with who saved each (`saved_by`: `slate` or `mirror`). Deleting the item keeps them (migration 0003), and the same goes for its comment threads and share links, so a recovered note gets them back. A note that comes back numbers its revisions on from the ones it kept.
 - **`library.store`** says which store serves the library: `files` (the default; the database holds a checked copy) or `database` (after the cutover, with `cutover_at`). While it's `database`, the copy from the files refuses to run.
 - **`folders`** holds folder paths, including empty folders. A check rejects leading, trailing or doubled slashes.
 - **`comment_threads`** and **`comments`** hold review comments. A comment's author is a `user` or an `agent`.

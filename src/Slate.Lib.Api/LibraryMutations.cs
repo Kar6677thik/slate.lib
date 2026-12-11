@@ -28,6 +28,8 @@ public sealed partial class LibraryStore
                 ? $"---\nid: {id:D}\n---\n\n# {title}\n\n"
                 : PrepareInitialMarkdown(request.InitialMarkdown, id, relative);
             RejectNul(source);
+            // Checked before writing, so an oversized note never reaches the disk (rereading it would refuse it).
+            if (Utf8.GetByteCount(source) > NoteDocument.MaxBytes) throw new InvalidDataException("Markdown note exceeds 2 MiB.");
             NoteDocument.Parse(source, relative);
             WriteNew(destination, source);
             Register(relative, source);
@@ -36,6 +38,9 @@ public sealed partial class LibraryStore
             return created;
         }
     }
+
+    // The files keep no history of their own beyond Git, so any id not in use can be taken; recovery is a plain create.
+    public LibraryNote Recover(CreateNoteRequest request) => CreateNote(request);
 
     public LibraryNote Capture(CaptureNoteRequest request)
     {
@@ -85,7 +90,7 @@ public sealed partial class LibraryStore
         }
     }
 
-    private static string PrepareInitialMarkdown(string markdown, Guid id, string relative)
+    internal static string PrepareInitialMarkdown(string markdown, Guid id, string relative)
     {
         var source = markdown.Replace("\r\n", "\n", StringComparison.Ordinal).TrimEnd() + "\n";
         NoteDocument parsed;
@@ -97,7 +102,7 @@ public sealed partial class LibraryStore
         return source;
     }
 
-    private static string NormalizeCaptureText(string? value, string label)
+    internal static string NormalizeCaptureText(string? value, string label)
     {
         var text = value?.Replace("\r\n", "\n", StringComparison.Ordinal).Trim();
         if (string.IsNullOrWhiteSpace(text)) throw new ArgumentException(label + " is required.");
@@ -105,7 +110,7 @@ public sealed partial class LibraryStore
         return text;
     }
 
-    private static string Slug(string text)
+    internal static string Slug(string text)
     {
         var firstLine = text.Split('\n', 2)[0].Trim();
         var slug = Regex.Replace(firstLine.ToLowerInvariant(), "[^a-z0-9]+", "-").Trim('-');
@@ -293,7 +298,7 @@ public sealed partial class LibraryStore
 
     private static string Parent(string relative) => relative.Contains('/') ? relative[..relative.LastIndexOf('/')] : "";
     private static string Join(string parent, string name) => parent.Length == 0 ? name : parent + "/" + name;
-    private static bool IsSameOrDescendant(string candidate, string source) =>
+    internal static bool IsSameOrDescendant(string candidate, string source) =>
         candidate.Equals(source, StringComparison.OrdinalIgnoreCase) || candidate.StartsWith(source + "/", StringComparison.OrdinalIgnoreCase);
 
     private static void EnsureAvailable(string destination)
@@ -310,7 +315,7 @@ public sealed partial class LibraryStore
     // to the database. New content is checked where it comes in (creating and saving notes; captures check their own
     // text), before anything on disk changes. Moves and renames rewrite content that is already there, so they never
     // fail on it halfway through.
-    private static void RejectNul(string source)
+    internal static void RejectNul(string source)
     {
         if (source.Contains('\0')) throw new InvalidDataException("A note can't contain a NUL character.");
     }
@@ -352,7 +357,7 @@ public sealed partial class LibraryStore
         }
     }
 
-    private static string RewriteAssetReferences(string markdown, string oldPath, string newPath)
+    internal static string RewriteAssetReferences(string markdown, string oldPath, string newPath)
     {
         return Regex.Replace(markdown, @"(?<prefix>!?\[[^\]\r\n]*\]\()(?<url>[^)\s]+)(?<suffix>\))", match =>
         {
@@ -363,7 +368,7 @@ public sealed partial class LibraryStore
         }, RegexOptions.CultureInvariant);
     }
 
-    private static bool CaseOnlyChange(string source, string destination) =>
+    internal static bool CaseOnlyChange(string source, string destination) =>
         string.Equals(source, destination, PathComparison) && !string.Equals(source, destination, StringComparison.Ordinal);
 
     /// <summary>The checks <see cref="MovePhysical"/> makes, run early, so a move that will be refused changes nothing (not even share links).</summary>

@@ -1,21 +1,35 @@
+using System.Globalization;
+using System.Text;
 using Npgsql;
 using Slate.Lib.Core;
 
 namespace Slate.Lib.Api.Database;
 
 /// <summary>
-/// The library served from the database (phase 3 of docs/STORAGE.md). For now it answers reads from the database and
-/// hands everything else to the file store it was given, calling <c>afterWrite</c> once a change is made so the copy can
-/// catch up; writes move into the database in a later step. Every answer has to match the file store's, which the
-/// contract suite (LibraryStoreContract) and the mirror's read check enforce.
+/// The library served from the database (phase 3 of docs/STORAGE.md). Reads come from the database. Notes and folders
+/// are created, saved, renamed, moved, copied and deleted there, each change in one transaction that also records the
+/// note's new version, and each is then written through to the Markdown files (<see cref="LibraryStore.Export"/>), so Git,
+/// search and links follow; those reads still come from the file store. Bulk operations, replay and the note workflows
+/// still go through the file store and call <c>afterWrite</c> so the database catches up, until they move too. Every
+/// answer has to match the file store's, which the contract suite (LibraryStoreContract) and the mirror's read check
+/// enforce.
 /// </summary>
-public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths paths, ILibraryStore files, Action afterWrite) : ILibraryStore
+public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths paths, LibraryStore files, Action afterWrite, AssetStore? assets = null) : ILibraryStore
 {
     private const int PageSize = 100;
+    private static readonly UTF8Encoding Utf8 = new(false, true);
+    private static readonly IReadOnlyList<FileChange> NoFiles = [];
+    private long exportFailures;
 
     public Guid LibraryId => files.LibraryId;
     public string LibraryVersion => files.LibraryVersion;
     public event Action<string?>? FoldersChanged { add => files.FoldersChanged += value; remove => files.FoldersChanged -= value; }
+
+    /// <summary>
+    /// How many changes were committed to the database but couldn't be written through to the files. The change stands
+    /// (the database is the source); the files catch up when the export verifier (a later step) rewrites them.
+    /// </summary>
+    public long ExportFailures => Interlocked.Read(ref exportFailures);
 
     public int NoteCount => (int)Scalar<long>("select count(*) from items where kind = 'note'", []);
 
@@ -59,21 +73,26 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     {
         if (!Path.GetExtension(relative).Equals(".md", StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("Only Markdown notes can be read.");
         paths.Resolve(relative);
-        using (var command = Command("select id, path, title, body from items where kind = 'note' and lower(path) = lower(@path)", ("path", relative)))
-        using (var reader = command.ExecuteReader())
-            while (reader.Read())
-            {
-                if (!string.Equals(reader.GetString(1), relative, LibraryStore.PathComparison)) continue;
-                var (id, body) = (reader.GetGuid(0), reader.GetString(3));
-                // The path as asked for, as the file store answers it, but the revision of the note as stored: where case
-                // doesn't matter (Windows) a differently-cased path still names the same note and revision, so a save with
-                // it is accepted.
-                return new(id, relative, reader.GetString(2), body, LibraryStore.Revision(id, reader.GetString(1), body));
-            }
+        if (Find(relative) is { } note) return note;
         // A folder on the way that isn't there is a missing folder, as on disk; either way the API answers 404.
         var parent = Parent(relative);
         if (parent.Length > 0 && !HasFolder(parent)) throw new DirectoryNotFoundException();
         throw new FileNotFoundException();
+    }
+
+    // The path as asked for, as the file store answers it, but the revision of the note as stored: where case doesn't
+    // matter (Windows) a differently-cased path still names the same note and revision, so a save with it is accepted.
+    private LibraryNote? Find(string relative)
+    {
+        using var command = Command("select id, path, title, body from items where kind = 'note' and lower(path) = lower(@path)", ("path", relative));
+        using var reader = command.ExecuteReader();
+        while (reader.Read())
+        {
+            if (!string.Equals(reader.GetString(1), relative, LibraryStore.PathComparison)) continue;
+            var (id, body) = (reader.GetGuid(0), reader.GetString(3));
+            return new(id, relative, reader.GetString(2), body, LibraryStore.Revision(id, reader.GetString(1), body));
+        }
+        return null;
     }
 
     public bool ContainsNote(Guid id) => Scalar<bool>("select exists (select 1 from items where id = @id and kind = 'note')", [("id", id)]);
@@ -113,8 +132,8 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         return notes;
     }
 
-    // Still answered by the file store: snapshots feed the copy itself, and details, search, links, previews, bulk state
-    // and attachments move in later steps.
+    // Still answered by the file store, which every change is written through to: snapshots feed the copy itself, and
+    // details, search, links, previews, bulk state and attachments move in later steps.
     public LibrarySnapshot Snapshot() => files.Snapshot();
     public ItemDetails Details(string relative) => files.Details(relative);
     public IReadOnlyList<LibraryNote> NotesAt(string relative) => files.NotesAt(relative);
@@ -133,30 +152,374 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     public AssetCleanupPreview PreviewAssetCleanup(Guid id) => files.PreviewAssetCleanup(id);
     public T WithWriterLock<T>(Func<T> action) => files.WithWriterLock(action);
 
-    // Changes go to the file store for now; the copy catches up after each one, even one that failed partway.
-    public LibraryNote CreateNote(CreateNoteRequest request) => Write(() => files.CreateNote(request));
-    public LibraryNote Capture(CaptureNoteRequest request) => Write(() => files.Capture(request));
-    public LibraryNote Update(Guid id, UpdateNoteRequest request) => Write(() => files.Update(id, request));
-    public LibraryNote Replay(ReplayNoteRequest request) => Write(() => files.Replay(request));
-    public LibraryMutation CreateFolder(CreateFolderRequest request) => Write(() => files.CreateFolder(request));
-    public LibraryMutation Rename(RenameItemRequest request) => Write(() => files.Rename(request));
-    public LibraryMutation Move(TransferItemRequest request) => Write(() => files.Move(request));
-    public LibraryMutation Copy(TransferItemRequest request) => Write(() => files.Copy(request));
-    public LibraryMutation Delete(DeleteItemRequest request) => Write(() => files.Delete(request));
-    public void Refresh() => Write(() => { files.Refresh(); return 0; });
-    public BulkOperationResult ApplyBulk(BulkApplyRequest request) => Write(() => files.ApplyBulk(request));
-    public LibraryNote Daily(DailyNoteRequest request) => Write(() => files.Daily(request));
-    public LibraryNote AnswerQuestion(Guid id, AnswerQuestionRequest request) => Write(() => files.AnswerQuestion(id, request));
-    public LibraryNote AppendCapture(Guid destinationId, AppendCaptureRequest request) => Write(() => files.AppendCapture(destinationId, request));
-    public LibraryNote ApplyWikiExport(Guid id, WikiExportRequest request) => Write(() => files.ApplyWikiExport(id, request));
-    public LibraryNote ApplyLinkRepair(Guid id, LinkRepairRequest request) => Write(() => files.ApplyLinkRepair(id, request));
-    public AssetCleanupResult CleanupAsset(Guid id, AssetCleanupRequest request) => Write(() => files.CleanupAsset(id, request));
-    public void RefreshAfterGitImport(IReadOnlyList<string> changedPaths) => Write(() => { files.RefreshAfterGitImport(changedPaths); return 0; });
+    // Still made by the file store; the copy catches up after each one, even one that failed partway.
+    public LibraryNote Replay(ReplayNoteRequest request) => Delegate(() => files.Replay(request));
+    public void Refresh() => Delegate(() => { files.Refresh(); return 0; });
+    public BulkOperationResult ApplyBulk(BulkApplyRequest request) => Delegate(() => files.ApplyBulk(request));
+    public LibraryNote AnswerQuestion(Guid id, AnswerQuestionRequest request) => Delegate(() => files.AnswerQuestion(id, request));
+    public LibraryNote AppendCapture(Guid destinationId, AppendCaptureRequest request) => Delegate(() => files.AppendCapture(destinationId, request));
+    public LibraryNote ApplyWikiExport(Guid id, WikiExportRequest request) => Delegate(() => files.ApplyWikiExport(id, request));
+    public LibraryNote ApplyLinkRepair(Guid id, LinkRepairRequest request) => Delegate(() => files.ApplyLinkRepair(id, request));
+    public AssetCleanupResult CleanupAsset(Guid id, AssetCleanupRequest request) => Delegate(() => files.CleanupAsset(id, request));
+    public void RefreshAfterGitImport(IReadOnlyList<string> changedPaths) => Delegate(() => { files.RefreshAfterGitImport(changedPaths); return 0; });
 
-    private T Write<T>(Func<T> change)
+    private T Delegate<T>(Func<T> change)
     {
         try { return change(); }
         finally { afterWrite(); }
+    }
+
+    // Changes made here. Each checks what the file store checks, in the same order, so a refused change fails the same
+    // way whichever store serves.
+
+    public LibraryNote CreateNote(CreateNoteRequest request) => Change(tx => CreateNoteIn(tx, request, recovering: false));
+
+    /// <summary>
+    /// Like <see cref="CreateNote"/>, but may take back the id of a deleted note: the database keeps a deleted note's
+    /// versions, comment threads and share links, and they belong to it again.
+    /// </summary>
+    public LibraryNote Recover(CreateNoteRequest request) => Change(tx => CreateNoteIn(tx, request, recovering: true));
+
+    private (LibraryNote, IReadOnlyList<FileChange>) CreateNoteIn(Transaction tx, CreateNoteRequest request, bool recovering)
+    {
+        paths.Resolve(request.FolderPath, true);
+        var folder = tx.StoredFolder(request.FolderPath) ?? throw new DirectoryNotFoundException();
+        var name = request.Name.Trim();
+        if (!name.EndsWith(".md", StringComparison.OrdinalIgnoreCase)) name += ".md";
+        paths.ValidateName(name);
+        var relative = Join(request.FolderPath, name);
+        paths.Resolve(relative);
+        var path = Join(folder, name);
+        tx.EnsureAvailable(path);
+        var id = request.Id is { } supplied && supplied != Guid.Empty ? supplied : Guid.NewGuid();
+        if (tx.HasItem(id)) throw new LibraryConflictException("That note ID already exists.");
+        // A deleted note's history stays, under its id. A new note taking that id would inherit it, so only recovery may.
+        if (!recovering && tx.HadItem(id))
+            throw new LibraryConflictException("That note ID belonged to a deleted note. Recover the note to bring it back, or create it without an ID.");
+        var title = string.IsNullOrWhiteSpace(request.Title) ? Path.GetFileNameWithoutExtension(name) : request.Title.Trim();
+        var markdown = string.IsNullOrWhiteSpace(request.InitialMarkdown)
+            ? $"---\nid: {id:D}\n---\n\n# {title}\n\n"
+            : LibraryStore.PrepareInitialMarkdown(request.InitialMarkdown, id, relative);
+        LibraryStore.RejectNul(markdown);
+        if (Utf8.GetByteCount(markdown) > NoteDocument.MaxBytes) throw new InvalidDataException("Markdown note exceeds 2 MiB.");
+        NoteDocument.Parse(markdown, relative);
+        return (tx.Save(id, path, markdown), [new FileChange.WriteNote(id, path, markdown)]);
+    }
+
+    public LibraryNote Capture(CaptureNoteRequest request) => Change(tx =>
+    {
+        if (request.CaptureId == Guid.Empty) throw new ArgumentException("A capture ID is required.");
+        if (request.Kind is not ("quick-thought" or "share")) throw new ArgumentException("Unsupported capture kind.");
+        var content = string.IsNullOrWhiteSpace(request.Content) ? null : LibraryStore.NormalizeCaptureText(request.Content, "Capture content");
+        var comment = string.IsNullOrWhiteSpace(request.Comment) ? null : LibraryStore.NormalizeCaptureText(request.Comment, "Capture comment");
+        var assetIds = (request.AssetIds ?? []).Distinct().ToArray();
+        if (assetIds.Length > 8) throw new ArgumentException("A capture can include at most eight attachments.");
+        if (content is null && comment is null && assetIds.Length == 0) throw new ArgumentException("Capture content or an attachment is required.");
+
+        var changes = new List<FileChange>();
+        const string inboxName = "inbox";
+        var inbox = tx.StoredFolder(inboxName);
+        if (inbox is null)
+        {
+            // Never beside an Inbox that differs only in case: the library treats those as one folder name.
+            tx.EnsureAvailable(inboxName);
+            tx.AddFolder(inboxName);
+            changes.Add(new FileChange.AddFolder(inboxName));
+            inbox = inboxName;
+        }
+        var instant = request.CapturedAt ?? DateTimeOffset.UtcNow;
+        var stem = LibraryStore.Slug(content ?? comment ?? "attachment");
+        var name = $"{instant:yyyy-MM-dd}-{stem}-{request.CaptureId:N}"[..Math.Min(92, 11 + stem.Length + 1 + 32)] + ".md";
+        var path = Join(inbox, name);
+        paths.Resolve(path);
+        var assetMarkdown = assetIds.Select(id => assets?.ReadMetadata(id) ?? throw new InvalidOperationException("Assets are not configured."))
+            .Select(metadata => AssetReferences.ForNote(path, metadata, metadata.OriginalFilename));
+        var sections = assetMarkdown.Concat(content is null ? [] : [content]).Concat(comment is null ? [] : [comment]);
+        var markdown = $"---\nid: {request.CaptureId:D}\n---\n\n{string.Join("\n\n", sections)}\n";
+        if (Encoding.UTF8.GetByteCount(markdown) > NoteDocument.MaxBytes) throw new InvalidDataException("Capture exceeds 2 MiB.");
+
+        if (tx.NoteById(request.CaptureId) is { } existing)
+        {
+            if (existing.Markdown == markdown) return (existing, changes);
+            throw new LibraryConflictException("That capture ID already belongs to different content.");
+        }
+        if (tx.HasItem(request.CaptureId)) throw new LibraryConflictException("That capture ID already belongs to different content.");
+        // As for any note: a deleted capture's history stays under its id, so a retry after the delete doesn't bring it back.
+        if (tx.HadItem(request.CaptureId)) throw new LibraryConflictException("That capture was saved and has since been deleted.");
+        tx.EnsureAvailable(path);
+        var saved = tx.Save(request.CaptureId, path, markdown);
+        changes.Add(new FileChange.WriteNote(request.CaptureId, path, markdown));
+        return (saved, changes);
+    });
+
+    public LibraryNote Update(Guid id, UpdateNoteRequest request) => Change(tx =>
+    {
+        var current = tx.NoteById(id) ?? throw new FileNotFoundException();
+        if (!string.Equals(current.Revision, request.Revision, StringComparison.Ordinal))
+            throw new LibraryPreconditionException("The note revision is stale.");
+        if (Utf8.GetByteCount(request.Markdown) > NoteDocument.MaxBytes) throw new InvalidDataException("Markdown note exceeds 2 MiB.");
+        LibraryStore.RejectNul(request.Markdown);
+        var parsed = NoteDocument.Parse(request.Markdown, current.Path);
+        if (parsed.Id != id) throw new InvalidDataException("An update must preserve the note ID.");
+        if (request.Markdown == current.Markdown) return (current, NoFiles);
+        return (tx.Save(id, current.Path, request.Markdown), [new FileChange.WriteNote(id, current.Path, request.Markdown)]);
+    });
+
+    public LibraryMutation CreateFolder(CreateFolderRequest request) => Change(tx =>
+    {
+        paths.Resolve(request.ParentPath, true);
+        var parent = tx.StoredFolder(request.ParentPath) ?? throw new DirectoryNotFoundException();
+        var name = paths.ValidateName(request.Name.Trim());
+        var relative = Join(request.ParentPath, name);
+        paths.Resolve(relative);
+        var path = Join(parent, name);
+        tx.EnsureAvailable(path);
+        tx.AddFolder(path);
+        return (new LibraryMutation(relative, true), (IReadOnlyList<FileChange>)[new FileChange.AddFolder(path)]);
+    });
+
+    public LibraryMutation Rename(RenameItemRequest request) => Change(tx =>
+    {
+        var item = Existing(tx, request.Path);
+        var name = request.NewName.Trim();
+        if (!item.IsDirectory && !name.EndsWith(".md", StringComparison.OrdinalIgnoreCase)) name += ".md";
+        paths.ValidateName(name);
+        var target = Join(Parent(request.Path), name);
+        paths.Resolve(target);
+        var path = Join(Parent(item.Path), name);
+        // Changing only the case keeps the name, where case doesn't matter; elsewhere it clashes with the name itself.
+        if (!LibraryStore.CaseOnlyChange(item.Path, path)) tx.EnsureAvailable(path);
+        files.EnsureFreeOnDisk(item.Path, path);
+        if (item.IsDirectory)
+        {
+            var subtree = Subtree(tx, item.Path, path);
+            files.AnnounceFolderGone(request.Path);
+            return (new LibraryMutation(target, true), MoveFolder(tx, item.Path, path, subtree));
+        }
+        var note = item.Note!;
+        var markdown = note.Markdown;
+        var oldStem = Path.GetFileNameWithoutExtension(request.Path);
+        if (!oldStem.Equals(Path.GetFileNameWithoutExtension(target), StringComparison.OrdinalIgnoreCase)) markdown = NoteDocument.AddAlias(markdown, oldStem);
+        markdown = LibraryStore.RewriteAssetReferences(markdown, item.Path, path);
+        tx.Save(note.Id, path, markdown);
+        return (new LibraryMutation(target, false, note.Id), MoveNote(note.Id, item.Path, path, note.Markdown, markdown));
+    });
+
+    public LibraryMutation Move(TransferItemRequest request) => Change(tx =>
+    {
+        var item = Existing(tx, request.SourcePath);
+        paths.Resolve(request.DestinationFolderPath, true);
+        var destination = tx.StoredFolder(request.DestinationFolderPath) ?? throw new DirectoryNotFoundException();
+        var target = Join(request.DestinationFolderPath, Path.GetFileName(request.SourcePath));
+        if (item.IsDirectory && LibraryStore.IsSameOrDescendant(target, request.SourcePath))
+            throw new ArgumentException("A folder cannot be moved into itself or a descendant.");
+        paths.Resolve(target);
+        var path = Join(destination, Path.GetFileName(item.Path));
+        if (!LibraryStore.CaseOnlyChange(item.Path, path)) tx.EnsureAvailable(path);
+        files.EnsureFreeOnDisk(item.Path, path);
+        if (item.IsDirectory)
+        {
+            var subtree = Subtree(tx, item.Path, path);
+            files.AnnounceFolderGone(request.SourcePath);
+            return (new LibraryMutation(target, true), MoveFolder(tx, item.Path, path, subtree));
+        }
+        var note = item.Note!;
+        var markdown = LibraryStore.RewriteAssetReferences(note.Markdown, item.Path, path);
+        tx.Save(note.Id, path, markdown);
+        return (new LibraryMutation(target, false, note.Id), MoveNote(note.Id, item.Path, path, note.Markdown, markdown));
+    });
+
+    public LibraryMutation Copy(TransferItemRequest request) => Change(tx =>
+    {
+        var item = Existing(tx, request.SourcePath);
+        paths.Resolve(request.DestinationFolderPath, true);
+        var destination = tx.StoredFolder(request.DestinationFolderPath) ?? throw new DirectoryNotFoundException();
+        var candidate = UniqueCopyName(tx, destination, Path.GetFileName(request.SourcePath), item.IsDirectory);
+        var target = Join(request.DestinationFolderPath, candidate);
+        paths.Resolve(target);
+        var path = Join(destination, candidate);
+        files.EnsureFreeOnDisk(null, path);
+        if (!item.IsDirectory)
+        {
+            var id = Guid.NewGuid();
+            var copied = LibraryStore.RewriteAssetReferences(NoteDocument.ReplaceId(item.Note!.Markdown, id), item.Path, path);
+            tx.Save(id, path, copied);
+            return (new LibraryMutation(target, false, id), (IReadOnlyList<FileChange>)[new FileChange.WriteNote(id, path, copied)]);
+        }
+        if (LibraryStore.IsSameOrDescendant(target, request.SourcePath))
+            throw new ArgumentException("A folder cannot be copied into itself or a descendant.");
+        tx.EnsureAvailable(path);
+        var subtree = Subtree(tx, item.Path, path, copying: true);
+        // The database holds only notes and folders, so a folder copies whole; the file store refuses a folder with
+        // anything else in it.
+        var changes = new List<FileChange>();
+        foreach (var folder in subtree.Folders)
+        {
+            var copy = path + folder[item.Path.Length..];
+            tx.AddFolder(copy);
+            changes.Add(new FileChange.AddFolder(copy));
+        }
+        foreach (var note in subtree.Notes)
+        {
+            var copy = path + note.Path[item.Path.Length..];
+            var id = Guid.NewGuid();
+            var markdown = LibraryStore.RewriteAssetReferences(NoteDocument.ReplaceId(note.Markdown, id), note.Path, copy);
+            tx.Save(id, copy, markdown);
+            changes.Add(new FileChange.WriteNote(id, copy, markdown));
+        }
+        return (new LibraryMutation(target, true), changes);
+    });
+
+    public LibraryMutation Delete(DeleteItemRequest request)
+    {
+        // As the file store does: pending edits reach Git first, so what's deleted can be recovered from history there.
+        files.FlushHistory();
+        return Change(tx =>
+        {
+            var item = Existing(tx, request.Path);
+            var count = item.IsDirectory ? tx.CountUnder(item.Path) + 1 : 1;
+            // The count is of notes and folders, but a file only on disk (one the database doesn't hold) needs the same
+            // confirmation before it goes with its folder.
+            if (item.IsDirectory && !request.Recursive && (count > 1 || files.HoldsAnything(item.Path)))
+                throw new LibraryConflictException("The folder is not empty; recursive confirmation is required.");
+            var holds = item.IsDirectory ? tx.NotesUnder(item.Path).ToDictionary(note => note.Id, note => note.Path[item.Path.Length..]) : null;
+            if (item.IsDirectory)
+            {
+                files.AnnounceFolderGone(request.Path);
+                tx.Execute("delete from items where starts_with(path, @prefix)", ("prefix", item.Path + "/"));
+                tx.Execute("delete from folders where path = @path or starts_with(path, @prefix)", ("path", item.Path), ("prefix", item.Path + "/"));
+            }
+            // Its versions, comment threads and share links stay (migration 0003), for recovery.
+            else tx.Execute("delete from items where id = @id", ("id", item.Note!.Id));
+            return (new LibraryMutation(request.Path, item.IsDirectory, null, count),
+                (IReadOnlyList<FileChange>)[new FileChange.DeleteItem(item.Path, item.Note?.Id, request.Recursive, holds)]);
+        });
+    }
+
+    public LibraryNote Daily(DailyNoteRequest request) => Change(tx =>
+    {
+        if (request.Date.Year < 1900) throw new ArgumentException("Choose a supported local date.");
+        // An existing top-level Daily folder is used whatever its case, as the file store does.
+        var changes = new List<FileChange>();
+        var folder = tx.TopLevelFolders().FirstOrDefault(name => name.Equals("daily", StringComparison.OrdinalIgnoreCase));
+        if (folder is null)
+        {
+            folder = "daily";
+            tx.EnsureAvailable(folder);
+            tx.AddFolder(folder);
+            changes.Add(new FileChange.AddFolder(folder));
+        }
+        var name = request.Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        if (tx.NoteAt(folder + "/" + name + ".md") is { } existing) return (existing, changes);
+        var id = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow.ToString("O");
+        var markdown = FrontMatter.SetScalars(NoteDocument.AddId("# " + name + "\n\n", id), new Dictionary<string, string> { ["created"] = now, ["updated"] = now });
+        var (note, created) = CreateNoteIn(tx, new(folder, name, name, id, markdown), recovering: false);
+        changes.AddRange(created);
+        return (note, changes);
+    });
+
+    /// <summary>
+    /// Runs one change in one transaction, under the file store's writer lock (so changes, reads of the files and the
+    /// export stay in order) and the copy's advisory lock (so a copy from the files never interleaves with it), then
+    /// writes it through to the files. A failed export doesn't fail the change: it's committed, and it's counted.
+    /// </summary>
+    private T Change<T>(Func<Transaction, (T Result, IReadOnlyList<FileChange> Files)> work) => files.WithWriterLock(() =>
+    {
+        (T Result, IReadOnlyList<FileChange> Files) done;
+        using (var connection = source.OpenConnection())
+        using (var transaction = connection.BeginTransaction())
+        {
+            var tx = new Transaction(connection, transaction, assets);
+            tx.Execute("select pg_advisory_xact_lock(@key)", ("key", LibraryMirror.LockKey));
+            try { done = work(tx); }
+            catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
+            {
+                // The checks above find clashes first; this is the database's own guard behind them.
+                throw new LibraryConflictException("The destination already exists.");
+            }
+            transaction.Commit();
+        }
+        if (done.Files.Count > 0)
+        {
+            try { files.Export(done.Files); }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException or LibraryConflictException)
+            {
+                Interlocked.Increment(ref exportFailures);
+            }
+        }
+        return done.Result;
+    });
+
+    private sealed record Item(string Path, bool IsDirectory, LibraryNote? Note);
+
+    // A folder or a note, at its stored path. The database holds no other files, so anything else isn't there.
+    private Item Existing(Transaction tx, string relative)
+    {
+        paths.Resolve(relative);
+        if (tx.StoredFolder(relative) is { } folder) return new(folder, true, null);
+        if (!Path.GetExtension(relative).Equals(".md", StringComparison.OrdinalIgnoreCase)) throw new FileNotFoundException();
+        var note = tx.NoteAt(relative) ?? throw new FileNotFoundException();
+        return new(note.Path, false, note);
+    }
+
+    private static void CheckSize(string markdown)
+    {
+        if (Utf8.GetByteCount(markdown) > NoteDocument.MaxBytes) throw new InvalidDataException("Markdown note exceeds 2 MiB.");
+    }
+
+    private static IReadOnlyList<FileChange> MoveNote(Guid id, string from, string to, string before, string after) =>
+        before == after ? [new FileChange.MoveItem(from, to, id)] : [new FileChange.MoveItem(from, to, id), new FileChange.WriteNote(id, to, after)];
+
+    private sealed record FolderTree(List<string> Folders, List<LibraryNote> Notes);
+
+    /// <summary>
+    /// A folder and everything in it, checked to fit at its new place (every path there must be one the library accepts,
+    /// such as within its length limit) before anything changes or any listener hears of it.
+    /// </summary>
+    private FolderTree Subtree(Transaction tx, string from, string to, bool copying = false)
+    {
+        var subtree = new FolderTree(tx.FoldersFrom(from), tx.NotesUnder(from));
+        foreach (var folder in subtree.Folders) paths.Resolve(to + folder[from.Length..]);
+        foreach (var note in subtree.Notes)
+        {
+            var path = to + note.Path[from.Length..];
+            paths.Resolve(path);
+            // Links to attachments are rewritten for the new place, which can make a note longer; a copy also gets a new
+            // id first, exactly as it will be saved (any new id is the same length).
+            var markdown = copying ? NoteDocument.ReplaceId(note.Markdown, Guid.Empty) : note.Markdown;
+            CheckSize(LibraryStore.RewriteAssetReferences(markdown, note.Path, path));
+        }
+        return subtree;
+    }
+
+    // Moves a folder and everything in it. Each note gets a new version (its path is part of it), and links to its
+    // attachments are rewritten for its new place, as the file store does.
+    private static List<FileChange> MoveFolder(Transaction tx, string from, string to, FolderTree subtree)
+    {
+        tx.Execute("update folders set path = @to || substr(path, length(@from) + 1) where path = @from or starts_with(path, @prefix)",
+            ("to", to), ("from", from), ("prefix", from + "/"));
+        var changes = new List<FileChange> { new FileChange.MoveItem(from, to, null, subtree.Notes.ToDictionary(note => note.Id, note => note.Path[from.Length..])) };
+        foreach (var note in subtree.Notes)
+        {
+            var path = to + note.Path[from.Length..];
+            var markdown = LibraryStore.RewriteAssetReferences(note.Markdown, note.Path, path);
+            tx.Save(note.Id, path, markdown);
+            if (markdown != note.Markdown) changes.Add(new FileChange.WriteNote(note.Id, path, markdown));
+        }
+        return changes;
+    }
+
+    private static string UniqueCopyName(Transaction tx, string folder, string original, bool directory)
+    {
+        var extension = directory ? "" : Path.GetExtension(original);
+        var stem = directory ? original : Path.GetFileNameWithoutExtension(original);
+        for (var number = 1; number < 10000; number++)
+        {
+            var candidate = stem + (number == 1 ? " copy" : $" copy {number}") + extension;
+            if (!tx.Taken(Join(folder, candidate))) return candidate;
+        }
+        throw new LibraryConflictException("No available copy name could be generated.");
     }
 
     private bool HasFolder(string relative)
@@ -184,4 +547,131 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
 
     private static string Parent(string relative) => relative.Contains('/') ? relative[..relative.LastIndexOf('/')] : "";
     private static string Join(string parent, string name) => parent.Length == 0 ? name : parent + "/" + name;
+
+    /// <summary>One change's transaction, with the lookups and writes changes are made of. Paths here are as stored.</summary>
+    private sealed class Transaction(NpgsqlConnection connection, NpgsqlTransaction transaction, AssetStore? assets)
+    {
+        public int Execute(string sql, params (string Name, object Value)[] parameters)
+        {
+            using var command = Command(sql, parameters);
+            return command.ExecuteNonQuery();
+        }
+
+        public List<T> Rows<T>(string sql, Func<NpgsqlDataReader, T> row, params (string Name, object Value)[] parameters)
+        {
+            var rows = new List<T>();
+            using var command = Command(sql, parameters);
+            using var reader = command.ExecuteReader();
+            while (reader.Read()) rows.Add(row(reader));
+            return rows;
+        }
+
+        /// <summary>The folder's path as stored, matching case the way the platform does; "" for the library root.</summary>
+        public string? StoredFolder(string relative) => relative.Length == 0 ? "" :
+            Rows("select path from folders where lower(path) = lower(@path)", r => r.GetString(0), ("path", relative))
+                .FirstOrDefault(path => string.Equals(path, relative, LibraryStore.PathComparison));
+
+        public LibraryNote? NoteAt(string relative) =>
+            Notes("kind = 'note' and lower(path) = lower(@path)", ("path", relative))
+                .FirstOrDefault(note => string.Equals(note.Path, relative, LibraryStore.PathComparison));
+
+        public List<string> TopLevelFolders() => Rows("select path from folders where strpos(path, '/') = 0 order by path", r => r.GetString(0));
+
+        public LibraryNote? NoteById(Guid id) => Notes("kind = 'note' and id = @id", ("id", id)).FirstOrDefault();
+
+        /// <summary>The notes anywhere under a folder.</summary>
+        public List<LibraryNote> NotesUnder(string folder) => Notes("kind = 'note' and starts_with(path, @prefix) order by path", ("prefix", folder + "/"));
+
+        /// <summary>A folder and every folder under it, parents first.</summary>
+        public List<string> FoldersFrom(string folder) =>
+            Rows("select path from folders where path = @path or starts_with(path, @prefix) order by path", r => r.GetString(0), ("path", folder), ("prefix", folder + "/"));
+
+        public int CountUnder(string folder) => (int)Rows("""
+            select (select count(*) from folders where starts_with(path, @prefix)) + (select count(*) from items where starts_with(path, @prefix))
+            """, r => r.GetInt64(0), ("prefix", folder + "/"))[0];
+
+        /// <summary>Whether anything has this name, ignoring case: two names that differ only in case are one name in the library.</summary>
+        public bool Taken(string path) => Rows("""
+            select exists (select 1 from folders where lower(path) = lower(@path)) or exists (select 1 from items where lower(path) = lower(@path))
+            """, r => r.GetBoolean(0), ("path", path))[0];
+
+        public void EnsureAvailable(string path)
+        {
+            if (Taken(path)) throw new LibraryConflictException("The destination already exists.");
+        }
+
+        public bool HasItem(Guid id) => Rows("select exists (select 1 from items where id = @id)", r => r.GetBoolean(0), ("id", id))[0];
+
+        public bool HadItem(Guid id) => Rows("select exists (select 1 from item_versions where item_id = @id)", r => r.GetBoolean(0), ("id", id))[0];
+
+        public void AddFolder(string path) => Execute("insert into folders (path) values (@path)", ("path", path));
+
+        /// <summary>
+        /// Writes a note at a path, as a new note or a new version of one: the same row, version and attachment links the
+        /// copy from the files writes, so the two can't tell each other's rows apart.
+        /// </summary>
+        public LibraryNote Save(Guid id, string path, string markdown)
+        {
+            // Every save, including one a rename (an alias) or a move (attachment links) made longer, keeps to the limit.
+            CheckSize(markdown);
+            var title = LibraryMirror.Clean(NoteDocument.Parse(markdown, path).Title);
+            var (frontMatter, created, updated) = LibraryMirror.Describe(new SnapshotNote(id, path, title, markdown));
+            var revision = Rows("""
+                insert into items (id, kind, path, title, body, front_matter, created_at, updated_at, revision)
+                values (@id, 'note', @path, @title, @body, @front_matter::jsonb, @created, @updated,
+                    coalesce((select max(revision) from item_versions where item_id = @id), 0) + 1)
+                on conflict (id) do update set path = excluded.path, title = excluded.title, body = excluded.body,
+                    front_matter = excluded.front_matter, revision = items.revision + 1, updated_at = now()
+                returning revision
+                """, r => r.GetInt64(0), ("id", id), ("path", path), ("title", title), ("body", markdown), ("front_matter", frontMatter),
+                ("created", created), ("updated", updated))[0];
+            Execute("""
+                insert into item_versions (item_id, revision, path, title, body, front_matter, saved_by)
+                values (@id, @revision, @path, @title, @body, @front_matter::jsonb, 'slate')
+                """, ("id", id), ("revision", revision), ("path", path), ("title", title), ("body", markdown), ("front_matter", frontMatter));
+            var linked = RecordAssets(AssetReferences.Extract(path, markdown).Distinct().ToArray());
+            Execute("delete from item_assets where item_id = @id", ("id", id));
+            Execute("insert into item_assets (item_id, asset_id) select @id, id from assets where id = any(@assets)", ("id", id), ("assets", linked));
+            return new(id, path, title, markdown, LibraryStore.Revision(id, path, markdown));
+        }
+
+        // An attachment is uploaded to the asset store, not the database, and a note can use it at once. Its details are
+        // recorded here with the note's links, since after the switch no copy from the files fills them in. Returns the
+        // attachments to link: a reference to one the store doesn't have (or can't read) gets no link, as in the copy, even
+        // if the database recorded it earlier. Without an asset store (some tests), the database's own records decide.
+        private Guid[] RecordAssets(Guid[] referenced)
+        {
+            if (assets is null) return referenced;
+            var readable = new List<Guid>();
+            foreach (var assetId in referenced)
+            {
+                AssetMetadata asset;
+                try { asset = assets.ReadMetadata(assetId); }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException or System.Text.Json.JsonException) { continue; }
+                readable.Add(assetId);
+                Execute("""
+                    insert into assets (id, original_filename, content_type, byte_size, sha256, extension, inline_image, created_at)
+                    values (@id, @name, @type, @size, @hash, @extension, @inline, @created)
+                    on conflict (id) do update set original_filename = excluded.original_filename, content_type = excluded.content_type,
+                        byte_size = excluded.byte_size, sha256 = excluded.sha256, extension = excluded.extension, inline_image = excluded.inline_image
+                    """, ("id", asset.Id), ("name", asset.OriginalFilename), ("type", asset.ContentType), ("size", asset.ByteSize),
+                    ("hash", asset.Sha256), ("extension", asset.Extension), ("inline", asset.InlineImage), ("created", asset.CreatedAt.ToUniversalTime()));
+            }
+            return [.. readable];
+        }
+
+        private List<LibraryNote> Notes(string where, params (string Name, object Value)[] parameters) =>
+            Rows("select id, path, title, body from items where " + where, r =>
+            {
+                var (id, path, body) = (r.GetGuid(0), r.GetString(1), r.GetString(3));
+                return new LibraryNote(id, path, r.GetString(2), body, LibraryStore.Revision(id, path, body));
+            }, parameters);
+
+        private NpgsqlCommand Command(string sql, (string Name, object Value)[] parameters)
+        {
+            var command = new NpgsqlCommand(sql, connection, transaction);
+            foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value);
+            return command;
+        }
+    }
 }

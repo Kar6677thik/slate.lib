@@ -38,7 +38,7 @@ public sealed record MirrorEntry(string Name, string Path, bool IsDirectory, Gui
 public static class LibraryMirror
 {
     // Distinct from the migration lock. Only one mirror run writes at a time, across every API process.
-    private const long LockKey = 0x534C_4154_4502;
+    internal const long LockKey = 0x534C_4154_4502;
     internal const int MaxExamples = 20;
 
     public static async Task<MirrorRun> SyncAsync(NpgsqlDataSource source, LibrarySnapshot snapshot, IReadOnlyList<AssetMetadata> assets, CancellationToken cancellationToken = default)
@@ -332,7 +332,7 @@ public static class LibraryMirror
     }
 
     /// <summary>The front matter Slate reads, as JSON, plus the note's own created and updated times when it records them.</summary>
-    private static (string Json, DateTimeOffset Created, DateTimeOffset Updated) Describe(SnapshotNote note)
+    internal static (string Json, DateTimeOffset Created, DateTimeOffset Updated) Describe(SnapshotNote note)
     {
         var now = DateTimeOffset.UtcNow;
         NoteDocument parsed;
@@ -355,7 +355,7 @@ public static class LibraryMirror
     // the source exactly), so NULs are dropped from them instead, and such a note keeps its row and its history.
     private static bool HasNul(SnapshotNote note) => note.Source.Contains('\0');
 
-    private static string Clean(string value) => value.Replace("\0", "", StringComparison.Ordinal);
+    internal static string Clean(string value) => value.Replace("\0", "", StringComparison.Ordinal);
 
     private static string Hash(string source) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(source))).ToLowerInvariant();
 
@@ -422,10 +422,10 @@ public sealed class LibraryMirrorService(SlateDatabase database, ILibraryStore l
                 (catalog, catalogVersion) = assets.All();
                 run = await LibraryMirror.SyncAsync(source, snapshot, catalog, cancellationToken);
                 comparison = await LibraryMirror.CompareAsync(source, snapshot, catalog, folder => ListAll(folder), cancellationToken);
-                if (paths is not null)
+                if (paths is not null && library is LibraryStore files)
                 {
                     // Phase 3: read everything back through the database store as the API will, and compare with the files.
-                    var store = new DatabaseLibraryStore(source, paths, library, () => { });
+                    var store = new DatabaseLibraryStore(source, paths, files, () => { });
                     var (reads, differences) = LibraryMirror.CompareReads(library, store, snapshot, cancellationToken);
                     comparison = comparison with
                     {

@@ -39,7 +39,8 @@ public sealed partial class GitSyncService
                     var destination = request.Folder.Length == 0 ? filename : request.Folder + "/" + filename;
                     var source = PortableNoteLinks.Rewrite(markdown, historical.Path, destination, new Dictionary<string, string> { [historical.Path] = destination });
                     if (request.Mode == "new") source = NoteDocument.ReplaceId(source, identity);
-                    result = library.CreateNote(new(request.Folder, request.Name, historical.Title.Replace("\0", string.Empty, StringComparison.Ordinal), identity, source));
+                    var create = new CreateNoteRequest(request.Folder, request.Name, historical.Title.Replace("\0", string.Empty, StringComparison.Ordinal), identity, source);
+                    result = request.Mode == "recover" ? library.Recover(create) : library.CreateNote(create);
                 }
                 CommitPendingCoreAsync(token).GetAwaiter().GetResult(); // Ordinary new commit; no reset, checkout of old HEAD, or history rewrite.
                 return result;
