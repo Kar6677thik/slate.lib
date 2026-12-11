@@ -260,6 +260,28 @@ public sealed class MirrorTests
     }
 
     [Fact]
+    public async Task NamesTheDatabaseCantTellApartAreNamedBeforeAnythingChanges()
+    {
+        if (TestDatabase.Server is null) return;
+        await using var db = await TestDatabase.CreateAsync();
+        await DatabaseMigrator.MigrateAsync(db.Source);
+        // Only meaningful where the database's lower() folds the Kelvin sign to k (any Unicode-aware locale does).
+        if (!await db.ScalarAsync<bool>("select lower(U&'\\212A') = 'k'")) return;
+        using var fixture = new TestLibrary();
+        var library = new LibraryStore(new LibraryPaths(fixture.Root));
+        await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []);
+        var notes = await db.ScalarAsync<long>("select count(*) from items");
+
+        fixture.Write("k.md", $"---\nid: {Guid.NewGuid()}\n---\n# k\n");
+        fixture.Write("\u212A.md", $"---\nid: {Guid.NewGuid()}\n---\n# Kelvin\n");
+        library.Refresh();
+        Assert.Equal(2, library.Snapshot().Notes.Count(n => n.Path is "k.md" or "\u212A.md")); // two notes to the library
+        var refused = await Assert.ThrowsAsync<MirrorRefusedException>(() => LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []));
+        Assert.Contains("k.md", refused.Message);
+        Assert.Equal(notes, await db.ScalarAsync<long>("select count(*) from items"));
+    }
+
+    [Fact]
     public void ALibraryThatFailedToRereadIsNotCopied()
     {
         using var fixture = new TestLibrary();

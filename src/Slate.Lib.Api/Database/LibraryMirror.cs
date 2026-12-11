@@ -52,6 +52,24 @@ public static class LibraryMirror
             if (await command.ExecuteScalarAsync(cancellationToken) is Guid other)
                 throw new MirrorRefusedException($"The database holds a different library ({other:D}), not this one ({snapshot.LibraryId:D}). Point Slate at an empty database or at this library's own; nothing was copied.");
         }
+        // The library tells names apart the way .NET does when ignoring case; the database's unique indexes use its own
+        // lower(), which can treat two of those names as one (the Kelvin sign K and k, say). Such a pair would fail the copy
+        // partway on every run with a bare constraint error, so it's found first and named.
+        await using (var command = new NpgsqlCommand("""
+            select string_agg(p, ' and ' order by p) from unnest(@notes) p group by lower(p) having count(*) > 1
+            union all
+            select string_agg(p, ' and ' order by p) from unnest(@folders) p group by lower(p) having count(*) > 1
+            limit 3
+            """, connection, transaction))
+        {
+            command.Parameters.AddWithValue("notes", snapshot.Notes.Where(n => !HasNul(n)).Select(n => n.Path).ToArray());
+            command.Parameters.AddWithValue("folders", snapshot.Folders.ToArray());
+            var clashes = new List<string>();
+            await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+                while (await reader.ReadAsync(cancellationToken)) clashes.Add(reader.GetString(0));
+            if (clashes.Count > 0)
+                throw new MirrorRefusedException($"The database counts these names as the same, though the library doesn't: {string.Join("; ", clashes)}. Rename one of each; nothing was copied.");
+        }
         await Execute(connection, transaction, "insert into library (id, schema_version) values (@id, 1) on conflict (id) do nothing", cancellationToken, ("id", snapshot.LibraryId));
 
         var stored = new Dictionary<Guid, (string Path, string Title, string Hash)>();

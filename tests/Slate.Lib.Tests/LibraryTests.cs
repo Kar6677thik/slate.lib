@@ -165,6 +165,7 @@ public sealed class LibraryTests
     [InlineData("id: &anchor value\ntitle: *anchor")]
     [InlineData("id: one\nid: two")]
     [InlineData("title: [not, scalar]")]
+    [InlineData("id: \"\\0\"")]
     public void RejectsMalformedMetadata(string yaml) =>
         Assert.Throws<InvalidDataException>(() => NoteDocument.Parse($"---\n{yaml}\n---\n# Example", "Example.md"));
 

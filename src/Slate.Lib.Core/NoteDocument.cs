@@ -77,11 +77,13 @@ public sealed record NoteDocument(
             }
         }
 
-        string? Scalar(string key)
+        // Descriptive values drop NULs (see WithoutNul); the ID is validated exactly as written.
+        string? Scalar(string key, bool exact = false)
         {
             if (metadata is null || !metadata.Children.TryGetValue(new YamlScalarNode(key), out var value)) return null;
             if (value is not YamlScalarNode scalar || string.IsNullOrWhiteSpace(scalar.Value))
                 throw new InvalidDataException($"Front matter '{key}' must be a nonempty scalar.");
+            if (exact) return scalar.Value;
             var cleaned = WithoutNul(scalar.Value);
             return string.IsNullOrWhiteSpace(cleaned) ? null : cleaned;
         }
@@ -108,7 +110,7 @@ public sealed record NoteDocument(
         }
 
         Guid? id = null;
-        if (Scalar("id") is { } idText)
+        if (Scalar("id", exact: true) is { } idText)
         {
             if (!Guid.TryParseExact(idText, "D", out var parsed) || idText[14] != '4' ||
                 !"89abAB".Contains(idText[19]))
