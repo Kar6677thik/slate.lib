@@ -28,6 +28,8 @@ public sealed partial class LibraryStore
                 ? $"---\nid: {id:D}\n---\n\n# {title}\n\n"
                 : PrepareInitialMarkdown(request.InitialMarkdown, id, relative);
             RejectNul(source);
+            // Checked before writing, so an oversized note never reaches the disk (rereading it would refuse it).
+            if (Utf8.GetByteCount(source) > NoteDocument.MaxBytes) throw new InvalidDataException("Markdown note exceeds 2 MiB.");
             NoteDocument.Parse(source, relative);
             WriteNew(destination, source);
             Register(relative, source);

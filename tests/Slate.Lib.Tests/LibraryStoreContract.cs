@@ -35,7 +35,7 @@ public abstract class LibraryStoreContract
     /// </summary>
     protected virtual bool KeepsOnlyNotes => false;
 
-    private static string Note(Guid id, string heading, string body = "") => $"---\nid: {id}\n---\n# {heading}\n\n{body}";
+    protected static string Note(Guid id, string heading, string body = "") => $"---\nid: {id}\n---\n# {heading}\n\n{body}";
 
     [Fact]
     public void ReadsANoteByIdAndByPath()
@@ -152,6 +152,10 @@ public abstract class LibraryStoreContract
         Assert.Equal(withSource.Id, NoteDocument.Parse(withSource.Markdown, withSource.Path).Id);
         Assert.Contains("# Given\n\nText", withSource.Markdown);
         Assert.Equal(["Fresh.md", "Given.md"], store.List("Empty", 0).Entries.Select(e => e.Name));
+
+        // A note over the size limit is refused before anything is saved.
+        Assert.Throws<InvalidDataException>(() => store.CreateNote(new("Empty", "Huge", InitialMarkdown: "# Huge\n\n" + new string('x', NoteDocument.MaxBytes))));
+        Assert.Throws<FileNotFoundException>(() => store.ReadPath("Empty/Huge.md"));
     }
 
     [Fact]
@@ -259,9 +263,15 @@ public abstract class LibraryStoreContract
     {
         if (Unavailable) return;
         using var fixture = new TestLibrary();
+        fixture.Write("Loose/readme.txt", "not a note");
         var store = Open(fixture);
         Assert.Throws<LibraryConflictException>(() => store.Delete(new("Science", false)));
         Assert.True(store.ContainsNote(fixture.NoteId));
+        // A folder holding only a file that isn't a note still needs confirmation.
+        Assert.Throws<LibraryConflictException>(() => store.Delete(new("Loose", false)));
+        Assert.True(store.FolderExists("Loose"));
+        store.Delete(new("Loose", true));
+        Assert.False(File.Exists(Path.Combine(fixture.Root, "Loose", "readme.txt")));
         store.Delete(new("Empty", false));
         Assert.False(store.FolderExists("Empty"));
         store.Delete(new("Science", true));
@@ -435,7 +445,7 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
 
     protected override ILibraryStore Open(TestLibrary fixture) => OpenBoth(fixture).Store;
 
-    private (DatabaseLibraryStore Store, LibraryStore Files, TestDatabase Db) OpenBoth(TestLibrary fixture)
+    private (DatabaseLibraryStore Store, LibraryStore Files, TestDatabase Db) OpenBoth(TestLibrary fixture, AssetStore? assets = null)
     {
         var db = TestDatabase.CreateAsync().GetAwaiter().GetResult();
         databases.Add(db);
@@ -444,7 +454,7 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
         var files = new LibraryStore(paths);
         void Copy() => LibraryMirror.SyncAsync(db.Source, files.Snapshot(), []).GetAwaiter().GetResult();
         Copy();
-        return (new DatabaseLibraryStore(db.Source, paths, files, Copy), files, db);
+        return (new DatabaseLibraryStore(db.Source, paths, files, Copy, assets), files, db);
     }
 
     [Fact]
@@ -492,6 +502,14 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
 
         store.Recover(new("Empty", "Note", Id: fixture.NoteId, InitialMarkdown: before.Markdown));
         Assert.Equal([1L, 2L], await db.ListAsync<long>($"select revision from item_versions where item_id = '{fixture.NoteId}' order by revision"));
+
+        // The same goes for a capture retried after its note was deleted; a retry while it's there is still fine.
+        var capture = new CaptureNoteRequest(Guid.NewGuid(), "Retried later");
+        var saved = store.Capture(capture);
+        Assert.Equal(saved, store.Capture(capture));
+        store.Delete(new(saved.Path, false));
+        Assert.Throws<LibraryConflictException>(() => store.Capture(capture));
+        Assert.False(store.ContainsNote(capture.CaptureId));
     }
 
     [Fact]
@@ -508,6 +526,54 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
         Assert.Equal(1, store.ExportFailures);
         // The file store still serves what's on disk, not a half-made change.
         Assert.Equal("Science/Databases/Note.md", files.Read(fixture.NoteId).Path);
+
+        // A later change never writes over, or deletes, a different note that an earlier failure left on disk.
+        store.CreateFolder(new("Science", "Databases"));
+        var other = store.CreateNote(new("Science/Databases", "Note"));
+        Assert.Equal(2, store.ExportFailures);
+        Assert.Equal(fixture.NoteId, files.ReadPath("Science/Databases/Note.md").Id);
+        store.Delete(new("Empty/Databases/Note.md", false));
+        Assert.Equal(3, store.ExportFailures);
+        Assert.True(files.ContainsNote(fixture.NoteId));
+        Assert.Equal(other, store.Read(other.Id));
+    }
+
+    [Fact]
+    public void AFolderMovesOnlyIfEverythingInItFitsAtItsNewPlace()
+    {
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var deep = "A/" + new string('b', 60) + "/" + new string('c', 95) + ".md";
+        fixture.Write(deep, Note(Guid.NewGuid(), "Deep"));
+        var (store, _, _) = OpenBoth(fixture);
+        var heard = new List<string?>();
+        store.FoldersChanged += heard.Add;
+        // Every path in the library is at most 220 characters; this rename would make the note's 230.
+        Assert.Throws<ArgumentException>(() => store.Rename(new("A", new string('a', 70))));
+        Assert.Empty(heard);
+        Assert.Equal(deep, store.NotesIn("A", true).Single().Path);
+        // Nor does it move or copy into a folder where its notes' paths would be too long.
+        var far = new string('e', 70);
+        store.CreateFolder(new("", far));
+        Assert.Throws<ArgumentException>(() => store.Move(new("A", far)));
+        Assert.Throws<ArgumentException>(() => store.Copy(new("A", far)));
+        Assert.Empty(heard);
+        Assert.Equal(2, store.NoteCount);
+    }
+
+    [Fact]
+    public async Task AnAttachmentANoteUsesIsRecordedWithIt()
+    {
+        // Uploads go to the asset store, not the database, and after the switch no copy fills the database in.
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var assets = new AssetStore(Microsoft.Extensions.Options.Options.Create(new AssetOptions { RootPath = Path.Combine(fixture.DerivedRoot, "assets") }));
+        var (store, _, db) = OpenBoth(fixture, assets);
+        var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==");
+        var asset = await assets.UploadAsync(Guid.NewGuid(), "dot.png", "image/png", new MemoryStream(png), png.Length, null, CancellationToken.None);
+        var capture = store.Capture(new(Guid.NewGuid(), "With a picture", AssetIds: [asset.Id]));
+        Assert.Equal("dot.png", await db.ScalarAsync<string>($"select original_filename from assets where id = '{asset.Id}'"));
+        Assert.Equal(1L, await db.ScalarAsync<long>($"select count(*) from item_assets where item_id = '{capture.Id}' and asset_id = '{asset.Id}'"));
     }
 
     private static List<LibraryEntry> ListAll(LibraryStore files, string folder)

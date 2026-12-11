@@ -1,46 +1,54 @@
+using Slate.Lib.Core;
+
 namespace Slate.Lib.Api;
 
 /// <summary>
 /// One change to the Markdown files, made by the database store after it commits the same change (phase 3 of
-/// docs/STORAGE.md), so Git, search and links follow the database.
+/// docs/STORAGE.md), so Git, search and links follow the database. A change that names a note carries its id, and is
+/// refused (counted as a failed export, the file left alone) if the files hold a different note there.
 /// </summary>
 public abstract record FileChange
 {
     /// <summary>Writes a note's exact source at its path, making any folders on the way.</summary>
-    public sealed record WriteNote(string Path, string Source) : FileChange;
+    public sealed record WriteNote(Guid Id, string Path, string Source) : FileChange;
 
     /// <summary>Makes a folder (with its .gitkeep, so Git keeps it while it's empty).</summary>
     public sealed record AddFolder(string Path) : FileChange;
 
-    /// <summary>Moves or renames a note or a folder, with everything in it.</summary>
-    public sealed record MoveItem(string From, string To, bool IsDirectory) : FileChange;
+    /// <summary>Moves or renames a note (<paramref name="Id"/>) or a folder (no id), with everything in it.</summary>
+    public sealed record MoveItem(string From, string To, Guid? Id) : FileChange;
 
-    /// <summary>Deletes a note, or a folder with everything in it.</summary>
-    public sealed record DeleteItem(string Path, bool IsDirectory) : FileChange;
+    /// <summary>
+    /// Deletes a note (<paramref name="Id"/>) or a folder (no id). A folder goes with everything in it only when the delete
+    /// was confirmed as recursive; otherwise anything still in it stops the delete.
+    /// </summary>
+    public sealed record DeleteItem(string Path, Guid? Id, bool Recursive) : FileChange;
 }
 
 public sealed partial class LibraryStore
 {
     /// <summary>
-    /// Makes changes the database store has already committed. The database has checked them, so they're applied as given;
-    /// then the notes are reread, indexed and marked for Git as if this store had made them. If one fails partway, the
-    /// notes are reread from disk anyway, so what this store serves matches the files, and the exception goes back to
-    /// the database store.
+    /// Makes changes the database store has already committed, then rereads, indexes and marks them for Git as if this
+    /// store had made them. If anything fails (including a file that holds a different note than the change expects), the
+    /// notes are reread from disk, so what this store serves matches the files, and the exception goes back to the
+    /// database store, which counts it. If that reread fails too, the index stays marked incomplete, so no snapshot is
+    /// taken from it.
     /// </summary>
     internal void Export(IReadOnlyList<FileChange> changes)
     {
         lock (gate)
         {
-            var structural = false;
-            var written = new List<string>();
             try
             {
+                var structural = false;
+                var written = new List<string>();
                 foreach (var change in changes)
                 {
                     switch (change)
                     {
-                        case FileChange.WriteNote(var relative, var source):
+                        case FileChange.WriteNote(var id, var relative, var source):
                             var full = paths.Resolve(relative);
+                            if (File.Exists(full)) ExpectNote(relative, id);
                             Directory.CreateDirectory(Path.GetDirectoryName(full)!);
                             AtomicReplace(full, source);
                             written.Add(relative);
@@ -51,18 +59,36 @@ public sealed partial class LibraryStore
                             var marker = Path.Combine(folder, ".gitkeep");
                             if (!File.Exists(marker)) WriteNew(marker, "");
                             break;
-                        case FileChange.MoveItem(var from, var to, var isDirectory):
+                        case FileChange.MoveItem(var from, var to, var id):
                             structural = true;
-                            MovePhysical(paths.Resolve(from), paths.Resolve(to), isDirectory);
+                            if (id is { } moving) ExpectNote(from, moving);
+                            MovePhysical(paths.Resolve(from), paths.Resolve(to), id is null);
                             break;
-                        case FileChange.DeleteItem(var relative, var isDirectory):
+                        case FileChange.DeleteItem(var relative, var id, var recursive):
                             structural = true;
                             var target = paths.Resolve(relative);
-                            if (isDirectory) { if (Directory.Exists(target)) Directory.Delete(target, true); }
-                            else if (File.Exists(target)) File.Delete(target);
+                            if (id is { } deleting)
+                            {
+                                // Already gone is fine, but not a copy of the note left somewhere else by an earlier failure.
+                                if (notes.TryGetValue(deleting, out var at) && !string.Equals(at, relative, PathComparison))
+                                    throw new InvalidDataException($"The files hold this note at {at}, not {relative}.");
+                                if (File.Exists(target)) { ExpectNote(relative, deleting); File.Delete(target); }
+                            }
+                            else if (Directory.Exists(target))
+                            {
+                                if (!recursive) { var keep = Path.Combine(target, ".gitkeep"); if (File.Exists(keep)) File.Delete(keep); }
+                                Directory.Delete(target, recursive);
+                            }
                             break;
                     }
                 }
+                if (structural) { RebuildIndex(); StructuralChange(); return; }
+                foreach (var relative in written)
+                {
+                    Register(relative, ReadFile(relative));
+                    IndexNote(ReadPath(relative));
+                }
+                if (written.Count == 0) { git?.MarkPending(); Interlocked.Increment(ref mutationVersion); }
             }
             catch
             {
@@ -70,13 +96,23 @@ public sealed partial class LibraryStore
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException) { }
                 throw;
             }
-            if (structural) { RebuildIndex(); StructuralChange(); return; }
-            foreach (var relative in written)
-            {
-                Register(relative, ReadFile(relative));
-                IndexNote(ReadPath(relative));
-            }
-            if (written.Count == 0) { git?.MarkPending(); Interlocked.Increment(ref mutationVersion); }
+        }
+    }
+
+    // The file at a path must be the note a change expects there, never another one left by an earlier failed export.
+    private void ExpectNote(string relative, Guid id)
+    {
+        var found = NoteDocument.Parse(ReadFile(relative), relative, allowMissingId: true).Id;
+        if (found != id) throw new InvalidDataException($"The file at {relative} holds a different note; it was left alone.");
+    }
+
+    /// <summary>Whether a folder on disk holds anything but its .gitkeep, such as a file the database doesn't know about.</summary>
+    internal bool HoldsAnything(string relative)
+    {
+        lock (gate)
+        {
+            var full = paths.Resolve(relative);
+            return Directory.Exists(full) && Directory.EnumerateFileSystemEntries(full).Any(entry => Path.GetFileName(entry) != ".gitkeep");
         }
     }
 

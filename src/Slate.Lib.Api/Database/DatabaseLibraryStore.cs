@@ -201,8 +201,9 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
             ? $"---\nid: {id:D}\n---\n\n# {title}\n\n"
             : LibraryStore.PrepareInitialMarkdown(request.InitialMarkdown, id, relative);
         LibraryStore.RejectNul(markdown);
+        if (Utf8.GetByteCount(markdown) > NoteDocument.MaxBytes) throw new InvalidDataException("Markdown note exceeds 2 MiB.");
         NoteDocument.Parse(markdown, relative);
-        return (tx.Save(id, path, markdown), [new FileChange.WriteNote(path, markdown)]);
+        return (tx.Save(id, path, markdown), [new FileChange.WriteNote(id, path, markdown)]);
     }
 
     public LibraryNote Capture(CaptureNoteRequest request) => Change(tx =>
@@ -243,9 +244,11 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
             throw new LibraryConflictException("That capture ID already belongs to different content.");
         }
         if (tx.HasItem(request.CaptureId)) throw new LibraryConflictException("That capture ID already belongs to different content.");
+        // As for any note: a deleted capture's history stays under its id, so a retry after the delete doesn't bring it back.
+        if (tx.HadItem(request.CaptureId)) throw new LibraryConflictException("That capture was saved and has since been deleted.");
         tx.EnsureAvailable(path);
         var saved = tx.Save(request.CaptureId, path, markdown);
-        changes.Add(new FileChange.WriteNote(path, markdown));
+        changes.Add(new FileChange.WriteNote(request.CaptureId, path, markdown));
         return (saved, changes);
     });
 
@@ -259,7 +262,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         var parsed = NoteDocument.Parse(request.Markdown, current.Path);
         if (parsed.Id != id) throw new InvalidDataException("An update must preserve the note ID.");
         if (request.Markdown == current.Markdown) return (current, NoFiles);
-        return (tx.Save(id, current.Path, request.Markdown), [new FileChange.WriteNote(current.Path, request.Markdown)]);
+        return (tx.Save(id, current.Path, request.Markdown), [new FileChange.WriteNote(id, current.Path, request.Markdown)]);
     });
 
     public LibraryMutation CreateFolder(CreateFolderRequest request) => Change(tx =>
@@ -288,8 +291,9 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         if (!LibraryStore.CaseOnlyChange(item.Path, path)) tx.EnsureAvailable(path);
         if (item.IsDirectory)
         {
+            var subtree = Subtree(tx, item.Path, path);
             files.AnnounceFolderGone(request.Path);
-            return (new LibraryMutation(target, true), MoveFolder(tx, item.Path, path));
+            return (new LibraryMutation(target, true), MoveFolder(tx, item.Path, path, subtree));
         }
         var note = item.Note!;
         var markdown = note.Markdown;
@@ -297,7 +301,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         if (!oldStem.Equals(Path.GetFileNameWithoutExtension(target), StringComparison.OrdinalIgnoreCase)) markdown = NoteDocument.AddAlias(markdown, oldStem);
         markdown = LibraryStore.RewriteAssetReferences(markdown, item.Path, path);
         tx.Save(note.Id, path, markdown);
-        return (new LibraryMutation(target, false, note.Id), MoveNote(item.Path, path, note.Markdown, markdown));
+        return (new LibraryMutation(target, false, note.Id), MoveNote(note.Id, item.Path, path, note.Markdown, markdown));
     });
 
     public LibraryMutation Move(TransferItemRequest request) => Change(tx =>
@@ -313,13 +317,14 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         if (!LibraryStore.CaseOnlyChange(item.Path, path)) tx.EnsureAvailable(path);
         if (item.IsDirectory)
         {
+            var subtree = Subtree(tx, item.Path, path);
             files.AnnounceFolderGone(request.SourcePath);
-            return (new LibraryMutation(target, true), MoveFolder(tx, item.Path, path));
+            return (new LibraryMutation(target, true), MoveFolder(tx, item.Path, path, subtree));
         }
         var note = item.Note!;
         var markdown = LibraryStore.RewriteAssetReferences(note.Markdown, item.Path, path);
         tx.Save(note.Id, path, markdown);
-        return (new LibraryMutation(target, false, note.Id), MoveNote(item.Path, path, note.Markdown, markdown));
+        return (new LibraryMutation(target, false, note.Id), MoveNote(note.Id, item.Path, path, note.Markdown, markdown));
     });
 
     public LibraryMutation Copy(TransferItemRequest request) => Change(tx =>
@@ -336,27 +341,28 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
             var id = Guid.NewGuid();
             var copied = LibraryStore.RewriteAssetReferences(NoteDocument.ReplaceId(item.Note!.Markdown, id), item.Path, path);
             tx.Save(id, path, copied);
-            return (new LibraryMutation(target, false, id), (IReadOnlyList<FileChange>)[new FileChange.WriteNote(path, copied)]);
+            return (new LibraryMutation(target, false, id), (IReadOnlyList<FileChange>)[new FileChange.WriteNote(id, path, copied)]);
         }
         if (LibraryStore.IsSameOrDescendant(target, request.SourcePath))
             throw new ArgumentException("A folder cannot be copied into itself or a descendant.");
         tx.EnsureAvailable(path);
+        var subtree = Subtree(tx, item.Path, path);
         // The database holds only notes and folders, so a folder copies whole; the file store refuses a folder with
         // anything else in it.
         var changes = new List<FileChange>();
-        foreach (var folder in tx.FoldersFrom(item.Path))
+        foreach (var folder in subtree.Folders)
         {
             var copy = path + folder[item.Path.Length..];
             tx.AddFolder(copy);
             changes.Add(new FileChange.AddFolder(copy));
         }
-        foreach (var note in tx.NotesUnder(item.Path))
+        foreach (var note in subtree.Notes)
         {
             var copy = path + note.Path[item.Path.Length..];
             var id = Guid.NewGuid();
             var markdown = LibraryStore.RewriteAssetReferences(NoteDocument.ReplaceId(note.Markdown, id), note.Path, copy);
             tx.Save(id, copy, markdown);
-            changes.Add(new FileChange.WriteNote(copy, markdown));
+            changes.Add(new FileChange.WriteNote(id, copy, markdown));
         }
         return (new LibraryMutation(target, true), changes);
     });
@@ -369,7 +375,9 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         {
             var item = Existing(tx, request.Path);
             var count = item.IsDirectory ? tx.CountUnder(item.Path) + 1 : 1;
-            if (item.IsDirectory && count > 1 && !request.Recursive)
+            // The count is of notes and folders, but a file only on disk (one the database doesn't hold) needs the same
+            // confirmation before it goes with its folder.
+            if (item.IsDirectory && !request.Recursive && (count > 1 || files.HoldsAnything(item.Path)))
                 throw new LibraryConflictException("The folder is not empty; recursive confirmation is required.");
             if (item.IsDirectory)
             {
@@ -379,23 +387,31 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
             }
             // Its versions, comment threads and share links stay (migration 0003), for recovery.
             else tx.Execute("delete from items where id = @id", ("id", item.Note!.Id));
-            return (new LibraryMutation(request.Path, item.IsDirectory, null, count), (IReadOnlyList<FileChange>)[new FileChange.DeleteItem(item.Path, item.IsDirectory)]);
+            return (new LibraryMutation(request.Path, item.IsDirectory, null, count), (IReadOnlyList<FileChange>)[new FileChange.DeleteItem(item.Path, item.Note?.Id, request.Recursive)]);
         });
     }
 
-    public LibraryNote Daily(DailyNoteRequest request) => files.WithWriterLock(() =>
+    public LibraryNote Daily(DailyNoteRequest request) => Change(tx =>
     {
         if (request.Date.Year < 1900) throw new ArgumentException("Choose a supported local date.");
         // An existing top-level Daily folder is used whatever its case, as the file store does.
-        var folder = TopLevelFolders().FirstOrDefault(name => name.Equals("daily", StringComparison.OrdinalIgnoreCase)) ?? "daily";
-        if (!HasFolder(folder)) CreateFolder(new("", folder));
+        var changes = new List<FileChange>();
+        var folder = tx.TopLevelFolders().FirstOrDefault(name => name.Equals("daily", StringComparison.OrdinalIgnoreCase));
+        if (folder is null)
+        {
+            folder = "daily";
+            tx.EnsureAvailable(folder);
+            tx.AddFolder(folder);
+            changes.Add(new FileChange.AddFolder(folder));
+        }
         var name = request.Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-        var relative = folder + "/" + name + ".md";
-        if (Find(relative) is { } existing) return existing;
+        if (tx.NoteAt(folder + "/" + name + ".md") is { } existing) return (existing, changes);
         var id = Guid.NewGuid();
         var now = DateTimeOffset.UtcNow.ToString("O");
         var markdown = FrontMatter.SetScalars(NoteDocument.AddId("# " + name + "\n\n", id), new Dictionary<string, string> { ["created"] = now, ["updated"] = now });
-        return CreateNote(new(folder, name, name, id, markdown));
+        var (note, created) = CreateNoteIn(tx, new(folder, name, name, id, markdown), recovering: false);
+        changes.AddRange(created);
+        return (note, changes);
     });
 
     /// <summary>
@@ -409,7 +425,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         using (var connection = source.OpenConnection())
         using (var transaction = connection.BeginTransaction())
         {
-            var tx = new Transaction(connection, transaction);
+            var tx = new Transaction(connection, transaction, assets);
             tx.Execute("select pg_advisory_xact_lock(@key)", ("key", LibraryMirror.LockKey));
             try { done = work(tx); }
             catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
@@ -442,22 +458,36 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         return new(note.Path, false, note);
     }
 
-    private static IReadOnlyList<FileChange> MoveNote(string from, string to, string before, string after) =>
-        before == after ? [new FileChange.MoveItem(from, to, false)] : [new FileChange.MoveItem(from, to, false), new FileChange.WriteNote(to, after)];
+    private static IReadOnlyList<FileChange> MoveNote(Guid id, string from, string to, string before, string after) =>
+        before == after ? [new FileChange.MoveItem(from, to, id)] : [new FileChange.MoveItem(from, to, id), new FileChange.WriteNote(id, to, after)];
+
+    private sealed record FolderTree(List<string> Folders, List<LibraryNote> Notes);
+
+    /// <summary>
+    /// A folder and everything in it, checked to fit at its new place (every path there must be one the library accepts,
+    /// such as within its length limit) before anything changes or any listener hears of it.
+    /// </summary>
+    private FolderTree Subtree(Transaction tx, string from, string to)
+    {
+        var subtree = new FolderTree(tx.FoldersFrom(from), tx.NotesUnder(from));
+        foreach (var folder in subtree.Folders) paths.Resolve(to + folder[from.Length..]);
+        foreach (var note in subtree.Notes) paths.Resolve(to + note.Path[from.Length..]);
+        return subtree;
+    }
 
     // Moves a folder and everything in it. Each note gets a new version (its path is part of it), and links to its
     // attachments are rewritten for its new place, as the file store does.
-    private static List<FileChange> MoveFolder(Transaction tx, string from, string to)
+    private static List<FileChange> MoveFolder(Transaction tx, string from, string to, FolderTree subtree)
     {
         tx.Execute("update folders set path = @to || substr(path, length(@from) + 1) where path = @from or starts_with(path, @prefix)",
             ("to", to), ("from", from), ("prefix", from + "/"));
-        var changes = new List<FileChange> { new FileChange.MoveItem(from, to, true) };
-        foreach (var note in tx.NotesUnder(from))
+        var changes = new List<FileChange> { new FileChange.MoveItem(from, to, null) };
+        foreach (var note in subtree.Notes)
         {
             var path = to + note.Path[from.Length..];
             var markdown = LibraryStore.RewriteAssetReferences(note.Markdown, note.Path, path);
             tx.Save(note.Id, path, markdown);
-            if (markdown != note.Markdown) changes.Add(new FileChange.WriteNote(path, markdown));
+            if (markdown != note.Markdown) changes.Add(new FileChange.WriteNote(note.Id, path, markdown));
         }
         return changes;
     }
@@ -472,15 +502,6 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
             if (!tx.Taken(Join(folder, candidate))) return candidate;
         }
         throw new LibraryConflictException("No available copy name could be generated.");
-    }
-
-    private List<string> TopLevelFolders()
-    {
-        var names = new List<string>();
-        using var command = Command("select path from folders where strpos(path, '/') = 0 order by path");
-        using var reader = command.ExecuteReader();
-        while (reader.Read()) names.Add(reader.GetString(0));
-        return names;
     }
 
     private bool HasFolder(string relative)
@@ -510,7 +531,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     private static string Join(string parent, string name) => parent.Length == 0 ? name : parent + "/" + name;
 
     /// <summary>One change's transaction, with the lookups and writes changes are made of. Paths here are as stored.</summary>
-    private sealed class Transaction(NpgsqlConnection connection, NpgsqlTransaction transaction)
+    private sealed class Transaction(NpgsqlConnection connection, NpgsqlTransaction transaction, AssetStore? assets)
     {
         public int Execute(string sql, params (string Name, object Value)[] parameters)
         {
@@ -535,6 +556,8 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         public LibraryNote? NoteAt(string relative) =>
             Notes("kind = 'note' and lower(path) = lower(@path)", ("path", relative))
                 .FirstOrDefault(note => string.Equals(note.Path, relative, LibraryStore.PathComparison));
+
+        public List<string> TopLevelFolders() => Rows("select path from folders where strpos(path, '/') = 0 order by path", r => r.GetString(0));
 
         public LibraryNote? NoteById(Guid id) => Notes("kind = 'note' and id = @id", ("id", id)).FirstOrDefault();
 
@@ -586,10 +609,32 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
                 insert into item_versions (item_id, revision, path, title, body, front_matter, saved_by)
                 values (@id, @revision, @path, @title, @body, @front_matter::jsonb, 'slate')
                 """, ("id", id), ("revision", revision), ("path", path), ("title", title), ("body", markdown), ("front_matter", frontMatter));
+            var referenced = AssetReferences.Extract(path, markdown).Distinct().ToArray();
+            RecordAssets(referenced);
             Execute("delete from item_assets where item_id = @id", ("id", id));
-            Execute("insert into item_assets (item_id, asset_id) select @id, id from assets where id = any(@assets)",
-                ("id", id), ("assets", AssetReferences.Extract(path, markdown).Distinct().ToArray()));
+            Execute("insert into item_assets (item_id, asset_id) select @id, id from assets where id = any(@assets)", ("id", id), ("assets", referenced));
             return new(id, path, title, markdown, LibraryStore.Revision(id, path, markdown));
+        }
+
+        // An attachment is uploaded to the asset store, not the database, and a note can use it at once. Its details are
+        // recorded here with the note's links, since after the switch no copy from the files fills them in. A reference
+        // to an attachment the store doesn't have (or can't read) gets no link, as in the copy.
+        private void RecordAssets(IReadOnlyList<Guid> referenced)
+        {
+            if (assets is null) return;
+            foreach (var assetId in referenced)
+            {
+                AssetMetadata asset;
+                try { asset = assets.ReadMetadata(assetId); }
+                catch (Exception exception) when (exception is IOException or InvalidDataException or ArgumentException or System.Text.Json.JsonException) { continue; }
+                Execute("""
+                    insert into assets (id, original_filename, content_type, byte_size, sha256, extension, inline_image, created_at)
+                    values (@id, @name, @type, @size, @hash, @extension, @inline, @created)
+                    on conflict (id) do update set original_filename = excluded.original_filename, content_type = excluded.content_type,
+                        byte_size = excluded.byte_size, sha256 = excluded.sha256, extension = excluded.extension, inline_image = excluded.inline_image
+                    """, ("id", asset.Id), ("name", asset.OriginalFilename), ("type", asset.ContentType), ("size", asset.ByteSize),
+                    ("hash", asset.Sha256), ("extension", asset.Extension), ("inline", asset.InlineImage), ("created", asset.CreatedAt.ToUniversalTime()));
+            }
         }
 
         private List<LibraryNote> Notes(string where, params (string Name, object Value)[] parameters) =>
