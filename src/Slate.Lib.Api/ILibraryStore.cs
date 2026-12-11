@@ -34,6 +34,8 @@ public interface ILibraryStore
 
     // Notes and folders
     LibraryNote CreateNote(CreateNoteRequest request);
+    /// <summary>Brings a deleted note back under its own id (from history), which <see cref="CreateNote"/> refuses where the store keeps deleted notes' history.</summary>
+    LibraryNote Recover(CreateNoteRequest request);
     LibraryNote Capture(CaptureNoteRequest request);
     LibraryNote Update(Guid id, UpdateNoteRequest request);
     LibraryNote Replay(ReplayNoteRequest request);

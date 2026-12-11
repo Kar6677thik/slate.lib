@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using Slate.Lib.Api;
+using Slate.Lib.Api.Database;
 using Slate.Lib.Core;
 using Xunit;
 
@@ -27,6 +28,12 @@ public abstract class LibraryStoreContract
 
     /// <summary>True when this store can't run here (the database store without SLATE_TEST_POSTGRES); its tests then pass vacuously.</summary>
     protected virtual bool Unavailable => false;
+
+    /// <summary>
+    /// True for a store that keeps only notes and folders (the database). It copies a folder whole; the file store refuses
+    /// a folder holding any other file, since it can't copy those yet.
+    /// </summary>
+    protected virtual bool KeepsOnlyNotes => false;
 
     private static string Note(Guid id, string heading, string body = "") => $"---\nid: {id}\n---\n# {heading}\n\n{body}";
 
@@ -233,9 +240,18 @@ public abstract class LibraryStoreContract
         Assert.Equal(("Empty/Databases copy", true), (folder.Path, folder.IsDirectory));
         Assert.Equal(3, store.List("Empty/Databases copy", 0).Entries.Count);
         Assert.Throws<ArgumentException>(() => store.Copy(new("Empty", "Empty/Databases copy")));
-        // A folder holding anything but notes and folders (Science has ignore.txt) isn't copied.
-        Assert.Throws<InvalidDataException>(() => store.Copy(new("Science", "Empty")));
-        Assert.Equal(6, store.NoteCount);
+        if (KeepsOnlyNotes)
+        {
+            Assert.Equal(new LibraryMutation("Empty/Science copy", true), store.Copy(new("Science", "Empty")));
+            Assert.Equal(3, store.NotesIn("Empty/Science copy", true).Count);
+            Assert.Equal(9, store.NoteCount);
+        }
+        else
+        {
+            // A folder holding anything but notes and folders (Science has ignore.txt) isn't copied.
+            Assert.Throws<InvalidDataException>(() => store.Copy(new("Science", "Empty")));
+            Assert.Equal(6, store.NoteCount);
+        }
     }
 
     [Fact]
@@ -252,6 +268,22 @@ public abstract class LibraryStoreContract
         Assert.False(store.ContainsNote(fixture.NoteId));
         Assert.Equal(0, store.NoteCount);
         Assert.Empty(store.List("", 0).Entries);
+    }
+
+    [Fact]
+    public void ADeletedNoteCanBeRecoveredUnderItsOwnId()
+    {
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var store = Open(fixture);
+        var before = store.Read(fixture.NoteId);
+        store.Delete(new("Science/Databases/Note.md", false));
+        Assert.False(store.ContainsNote(fixture.NoteId));
+        var back = store.Recover(new("Empty", "Note", Id: fixture.NoteId, InitialMarkdown: before.Markdown));
+        // Initial Markdown is tidied the same way for every new note: one newline at the end.
+        Assert.Equal(("Empty/Note.md", before.Markdown.TrimEnd() + "\n"), (back.Path, back.Markdown));
+        Assert.Equal(back, store.Read(fixture.NoteId));
+        Assert.Throws<LibraryConflictException>(() => store.Recover(new("Empty", "Again", Id: fixture.NoteId)));
     }
 
     [Fact]
@@ -389,26 +421,105 @@ public sealed class FileLibraryStoreContractTests : LibraryStoreContract
 }
 
 /// <summary>
-/// The contract, against the database store: each test's library is copied into a fresh database, and reads come from
-/// there. Changes still go through the file store for now, and the copy catches up after each one. Needs
-/// SLATE_TEST_POSTGRES, like <see cref="DatabaseTests"/>.
+/// The contract, against the database store: each test's library is copied into a fresh database, which then serves it.
+/// Notes and folders change in the database and are written through to the files; what still goes through the file store
+/// (bulk operations, replay, the note workflows) is copied across after each change. Needs SLATE_TEST_POSTGRES, like
+/// <see cref="DatabaseTests"/>.
 /// </summary>
 public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, IDisposable
 {
     private readonly List<TestDatabase> databases = [];
 
     protected override bool Unavailable => TestDatabase.Server is null;
+    protected override bool KeepsOnlyNotes => true;
 
-    protected override ILibraryStore Open(TestLibrary fixture)
+    protected override ILibraryStore Open(TestLibrary fixture) => OpenBoth(fixture).Store;
+
+    private (DatabaseLibraryStore Store, LibraryStore Files, TestDatabase Db) OpenBoth(TestLibrary fixture)
     {
         var db = TestDatabase.CreateAsync().GetAwaiter().GetResult();
         databases.Add(db);
-        Slate.Lib.Api.Database.DatabaseMigrator.MigrateAsync(db.Source).GetAwaiter().GetResult();
+        DatabaseMigrator.MigrateAsync(db.Source).GetAwaiter().GetResult();
         var paths = new LibraryPaths(fixture.Root);
         var files = new LibraryStore(paths);
-        void Copy() => Slate.Lib.Api.Database.LibraryMirror.SyncAsync(db.Source, files.Snapshot(), []).GetAwaiter().GetResult();
+        void Copy() => LibraryMirror.SyncAsync(db.Source, files.Snapshot(), []).GetAwaiter().GetResult();
         Copy();
-        return new Slate.Lib.Api.Database.DatabaseLibraryStore(db.Source, paths, files, Copy);
+        return (new DatabaseLibraryStore(db.Source, paths, files, Copy), files, db);
+    }
+
+    [Fact]
+    public async Task EveryChangeIsWrittenThroughToTheFiles()
+    {
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var (store, files, db) = OpenBoth(fixture);
+        var note = store.CreateNote(new("Empty", "One"));
+        store.Update(note.Id, new(note.Markdown + "More.\n", note.Revision));
+        store.CreateFolder(new("", "Two"));
+        store.Move(new("Empty/One.md", "Two"));
+        store.Rename(new("Two/One.md", "Uno"));
+        store.Rename(new("Science/Databases", "Data"));
+        store.Copy(new("Science", "Two"));
+        store.Capture(new(Guid.NewGuid(), "A thought"));
+        store.Daily(new(new DateOnly(2026, 12, 11)));
+        store.Delete(new("Science/Data/Note.md", false));
+
+        // The files hold exactly what the database does, and the file store's own reads (search, links, snapshots) see it.
+        var snapshot = files.Snapshot();
+        var comparison = await LibraryMirror.CompareAsync(db.Source, snapshot, [], folder => ListAll(files, folder));
+        Assert.True(comparison.Matches, string.Join("; ", comparison.Examples.Select(e => $"{e.Kind} {e.What} {e.Where}")));
+        Assert.Equal(["Two/Science copy/Data/Note.md", "Two/Uno.md"], snapshot.Notes.Select(n => n.Path).Where(p => p.StartsWith("Two/")));
+        Assert.Contains("More.", files.Read(note.Id).Markdown);
+        Assert.Equal(0, store.ExportFailures);
+
+        // Every save is a version: created, saved, moved, renamed.
+        Assert.Equal([1L, 2L, 3L, 4L], await db.ListAsync<long>($"select revision from item_versions where item_id = '{note.Id}' order by revision"));
+        Assert.Equal("slate", await db.ScalarAsync<string>($"select saved_by from item_versions where item_id = '{note.Id}' and revision = 4"));
+    }
+
+    [Fact]
+    public async Task ADeletedNotesIdIsTakenBackOnlyByRecovery()
+    {
+        // Its versions, comment threads and share links stay under its id, so a new note mustn't pick them up.
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var (store, _, db) = OpenBoth(fixture);
+        var before = store.Read(fixture.NoteId);
+        store.Delete(new("Science/Databases/Note.md", false));
+        var refused = Assert.Throws<LibraryConflictException>(() => store.CreateNote(new("Empty", "Fresh", Id: fixture.NoteId)));
+        Assert.Contains("deleted note", refused.Message);
+        Assert.False(store.ContainsNote(fixture.NoteId));
+
+        store.Recover(new("Empty", "Note", Id: fixture.NoteId, InitialMarkdown: before.Markdown));
+        Assert.Equal([1L, 2L], await db.ListAsync<long>($"select revision from item_versions where item_id = '{fixture.NoteId}' order by revision"));
+    }
+
+    [Fact]
+    public void AChangeTheFilesCantTakeStillStandsAndIsCounted()
+    {
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var (store, files, _) = OpenBoth(fixture);
+        // Something on disk the database doesn't know about blocks the move there.
+        fixture.Write("Empty/Databases/stray.txt", "in the way");
+        var moved = store.Move(new("Science/Databases", "Empty"));
+        Assert.Equal(new LibraryMutation("Empty/Databases", true), moved);
+        Assert.Equal("Empty/Databases/Note.md", store.Read(fixture.NoteId).Path);
+        Assert.Equal(1, store.ExportFailures);
+        // The file store still serves what's on disk, not a half-made change.
+        Assert.Equal("Science/Databases/Note.md", files.Read(fixture.NoteId).Path);
+    }
+
+    private static List<LibraryEntry> ListAll(LibraryStore files, string folder)
+    {
+        var entries = new List<LibraryEntry>();
+        for (int? page = 0; page is { } current;)
+        {
+            var listing = files.List(folder, current);
+            entries.AddRange(listing.Entries);
+            page = listing.NextPage;
+        }
+        return entries;
     }
 
     public void Dispose()
