@@ -269,13 +269,15 @@ public abstract class LibraryStoreContract
     {
         using var fixture = new TestLibrary();
         var store = Open(fixture);
-        var heard = new List<string?>();
-        store.FoldersChanged += folder => heard.Add(folder);
+        // Listeners (share links closing) run before the folder goes, so they can still look at it; the store's own
+        // methods must work from inside one.
+        var heard = new List<(string Folder, bool StillThere)>();
+        store.FoldersChanged += folder => { if (folder is not null) heard.Add((folder, store.FolderExists(folder))); };
         store.Rename(new("Science/Databases", "Data"));
-        Assert.Contains("Science/Databases", heard);
+        Assert.Contains(("Science/Databases", true), heard);
         heard.Clear();
         store.Delete(new("Empty", false));
-        Assert.Contains("Empty", heard);
+        Assert.Contains(("Empty", true), heard);
     }
 
     [Fact]
@@ -306,6 +308,7 @@ public abstract class LibraryStoreContract
         Assert.Throws<LibraryConflictException>(() => store.PreviewBulk(new(preview.OperationId, "move", ["Science/Other.md"], "Empty")));
 
         Assert.Throws<LibraryPreconditionException>(() => store.ApplyBulk(new(preview.OperationId, "not the fingerprint")));
+        Assert.Equal(("Science/Databases/Note.md", "Science/Other.md"), (store.Read(fixture.NoteId).Path, store.Read(other.Id).Path));
         var applied = store.ApplyBulk(new(preview.OperationId, preview.Fingerprint));
         Assert.Equal("completed", applied.State);
         Assert.Equal("Empty/Note.md", store.Read(fixture.NoteId).Path);
