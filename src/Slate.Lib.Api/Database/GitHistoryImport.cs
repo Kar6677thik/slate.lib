@@ -30,6 +30,8 @@ public static class GitHistoryImport
         }
 
         var history = await git.FileVersionsAsync(limit, cancellationToken);
+        // Without a history to read, nothing is recorded, so the copy runs once there is one.
+        if (!history.Available) return new(false, 0, 0, false, "Git has no history to copy yet.");
         var byNote = new Dictionary<Guid, List<GitFileVersion>>();
         foreach (var version in history.Versions)
         {

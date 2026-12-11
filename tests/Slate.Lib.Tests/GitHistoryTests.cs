@@ -95,6 +95,31 @@ public sealed class GitHistoryStoreContractTests
     }
 
     [Fact]
+    public async Task ACopyWithoutAGitHistoryIsNotRecordedAsDone()
+    {
+        if (TestDatabase.Server is null) return;
+        await using var db = await TestDatabase.CreateAsync();
+        await DatabaseMigrator.MigrateAsync(db.Source);
+        using var fixture = new TestLibrary();
+        var git = Git(fixture);
+        var library = new LibraryStore(new LibraryPaths(fixture.Root), null, git);
+        await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []);
+
+        // No repository yet: nothing is copied, and nothing says it was.
+        var early = await GitHistoryImport.ImportAsync(db.Source, library.LibraryId, git);
+        Assert.False(early.Ran);
+        Assert.False(await db.ScalarAsync<bool>("select history_imported_at is not null from library"));
+
+        await git.InitializeAsync();
+        var original = library.Read(fixture.NoteId);
+        library.Update(original.Id, new(original.Markdown + "\nlater", original.Revision));
+        await git.FlushAsync(library);
+        var result = await GitHistoryImport.ImportAsync(db.Source, library.LibraryId, git);
+        Assert.True(result.Ran);
+        Assert.True(await db.ScalarAsync<bool>("select history_imported_at is not null from library"));
+    }
+
+    [Fact]
     public async Task PastTheLimitTheNewestVersionsAreKept()
     {
         if (TestDatabase.Server is null) return;

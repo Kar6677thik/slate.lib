@@ -252,12 +252,12 @@ public sealed partial class GitSyncService
     /// </summary>
     public async Task<GitFileVersions> FileVersionsAsync(int limit, CancellationToken cancellationToken = default)
     {
-        if (!IsRepository) return new([], false);
+        if (!IsRepository) return new([], false, false);
         string log;
         await gate.WaitAsync(cancellationToken);
         try
         {
-            if ((await RunAsync(["rev-parse", "--verify", "--quiet", "HEAD"], cancellationToken, allowFailure: true)).ExitCode != 0) return new([], false);
+            if ((await RunAsync(["rev-parse", "--verify", "--quiet", "HEAD"], cancellationToken, allowFailure: true)).ExitCode != 0) return new([], false, false);
             log = (await RunRequiredAsync(["-c", "core.quotePath=false", "log", "--no-renames", "--diff-filter=AM", "--name-only", "--format=%x1e%H%x1f%cI%x1f%an", "HEAD"],
                 cancellationToken)).StdOut;
         }
@@ -657,4 +657,5 @@ public sealed class GitBackgroundService(GitSyncService git, ILibraryStore libra
 public sealed record GitFileVersion(string Commit, DateTimeOffset At, string Author, string Path, string Source);
 
 /// <summary>Versions from the history, oldest first; <see cref="Truncated"/> when older ones were left out.</summary>
-public sealed record GitFileVersions(IReadOnlyList<GitFileVersion> Versions, bool Truncated);
+/// <param name="Available">False when there was no Git history to read (no repository, or no commit yet).</param>
+public sealed record GitFileVersions(IReadOnlyList<GitFileVersion> Versions, bool Truncated, bool Available = true);
