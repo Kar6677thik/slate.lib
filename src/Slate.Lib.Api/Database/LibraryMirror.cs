@@ -88,6 +88,15 @@ public static class LibraryMirror
             if (await command.ExecuteScalarAsync(cancellationToken) is "database" && !importing)
                 throw new MirrorRefusedException("The database serves the library now, so the copy from the files is off; nothing was copied.");
         }
+        // Taking in outside changes while the database serves has to take all of them: leaving a note out would make it
+        // vanish from what's served, with nothing left waiting to bring it back.
+        if (importing)
+        {
+            var unstorable = snapshot.Notes.Where(HasNul).Select(note => note.Path)
+                .Concat((comments ?? []).Where(HasNul).Select(file => NoteCommentStore.RelativeDirectory + "/" + file.NoteId.ToString("D") + ".json")).Take(3).ToList();
+            if (unstorable.Count > 0)
+                throw new MirrorRefusedException($"These files hold a NUL character, which the database can't store: {string.Join(", ", unstorable)}. Remove it; nothing was taken in.");
+        }
 
         var stored = new Dictionary<Guid, (string Path, string Title, string Hash)>();
         await using (var command = new NpgsqlCommand("select id, path, title, encode(sha256(convert_to(body, 'UTF8')), 'hex') from items where kind = 'note'", connection, transaction))

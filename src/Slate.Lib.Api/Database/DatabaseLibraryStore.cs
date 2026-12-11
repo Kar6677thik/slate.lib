@@ -21,8 +21,12 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     private static readonly UTF8Encoding Utf8 = new(false, true);
     private static readonly IReadOnlyList<FileChange> NoFiles = [];
     private long exportFailures;
+    // A change reached the database but not the files, and no export check has caught them up since.
+    private volatile bool behind;
 
     public Guid LibraryId => files.LibraryId;
+    /// <summary>The file store this store writes through to.</summary>
+    internal LibraryStore Files => files;
     public string LibraryVersion => files.LibraryVersion;
     public event Action<string?>? FoldersChanged { add => files.FoldersChanged += value; remove => files.FoldersChanged -= value; }
 
@@ -38,18 +42,22 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     /// written where the database puts it, with its exact source, moved there first if the files hold it elsewhere. Every
     /// repair is its own change to the files, so one that can't be made (a different note in the way, say) is counted and
     /// the rest still go ahead. Nothing on disk is ever deleted: a note or folder the database doesn't have is reported, not
-    /// removed, since it may hold work the database never saw. Runs under the writer lock, so no change interleaves.
+    /// removed, since it may hold work the database never saw. The exception is a note the database had and deleted (its
+    /// versions are kept): its file is what a delete whose write-through failed left behind, and it's removed. Runs under
+    /// the writer lock, so no change interleaves.
     /// </summary>
     public ExportCheck VerifyExport() => files.WithWriterLock(() =>
     {
         List<string> folders;
         List<LibraryNote> notes;
+        HashSet<Guid> deleted;
         using (var connection = source.OpenConnection())
         using (var transaction = connection.BeginTransaction(System.Data.IsolationLevel.RepeatableRead))
         {
             var tx = new Transaction(connection, transaction, assets);
             folders = tx.Rows("select path from folders", r => r.GetString(0));
             notes = tx.AllNotes();
+            deleted = [.. tx.Rows("select distinct v.item_id from item_versions v where not exists (select 1 from items i where i.id = v.item_id)", r => r.GetGuid(0))];
             transaction.Commit();
         }
         // The files as they are now, not as this store last saw them.
@@ -92,7 +100,13 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
             if (!File.Exists(Path.Combine(full, ".gitkeep")) && Directory.Exists(full) && !Directory.EnumerateFileSystemEntries(full).Any())
                 Repair(new FileChange.AddFolder(folder));
         }
+        foreach (var stale in held.Values.Where(note => deleted.Contains(note.Id)).ToList())
+        {
+            Repair(new FileChange.DeleteItem(stale.Path, stale.Id, false));
+            held.Remove(stale.Id);
+        }
         var extra = held.Values.Select(note => note.Path).Concat(onDisk).Order(StringComparer.Ordinal).ToList();
+        if (failed == 0) behind = false;
         return new ExportCheck(notes.Count + folders.Count, rewritten, failed, extra);
     });
 
@@ -233,7 +247,16 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
 
     // The files changing outside Slate (a Git pull or restore): the file store rereads them and the copy catches up, even
     // after a refresh that failed partway, until Git writes to the database.
-    public void Refresh() => Delegate(() => { files.Refresh(); return 0; });
+    /// <summary>
+    /// Rereads the files and takes them into the database. While a change the database holds hasn't reached the files
+    /// (its write-through failed and no export check has caught up yet), that would put the older file back over it, so
+    /// the refresh is refused until the export check has run. A Git import isn't refused: its changes have to be taken in.
+    /// </summary>
+    public void Refresh()
+    {
+        if (behind) throw new LibraryConflictException("Some changes saved in the library haven't reached its files yet; the export check catches them up within a minute. Refresh again then.");
+        Delegate(() => { files.Refresh(); return 0; });
+    }
     public void RefreshAfterGitImport(IReadOnlyList<string> changedPaths) => Delegate(() => { files.RefreshAfterGitImport(changedPaths); return 0; });
 
     private T Delegate<T>(Func<T> change)
@@ -854,6 +877,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException or LibraryConflictException)
             {
                 Interlocked.Increment(ref exportFailures);
+                behind = true;
             }
         }
         return done.Result;

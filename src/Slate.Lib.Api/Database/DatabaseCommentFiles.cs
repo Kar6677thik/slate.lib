@@ -16,6 +16,8 @@ public sealed class DatabaseCommentFiles(NpgsqlDataSource source, CommentFiles f
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private long exportFailures;
     private readonly Lock writing = new();
+    /// <summary>Held while comments are saved and checked; the import of outside changes holds it too.</summary>
+    internal Lock Lock => writing;
     // Notes whose comment file a change couldn't write. A note whose last thread went has no rows left to find it by, so
     // the export check looks here too, until it has rewritten the file.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, byte> unwritten = new();
@@ -31,6 +33,15 @@ public sealed class DatabaseCommentFiles(NpgsqlDataSource source, CommentFiles f
         var file = Load(connection, transaction, noteId);
         transaction.Commit();
         return file;
+    }
+
+    // Whether the database has, or had, this note.
+    private bool Known(Guid noteId)
+    {
+        using var connection = source.OpenConnection();
+        using var command = new NpgsqlCommand("select exists (select 1 from items where id = @id) or exists (select 1 from item_versions where item_id = @id)", connection);
+        command.Parameters.AddWithValue("id", noteId);
+        return command.ExecuteScalar() is true;
     }
 
     public IEnumerable<Guid> NoteIds()
@@ -175,10 +186,22 @@ public sealed class DatabaseCommentFiles(NpgsqlDataSource source, CommentFiles f
         foreach (var id in files.NoteIds())
         {
             if (ids.Contains(id) || !unwritten.IsEmpty && unwritten.ContainsKey(id)) continue;
-            bool holds;
+            bool holds, readable = true;
             try { holds = files.Load(id).Threads.Count > 0; }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException) { holds = true; }
-            if (holds) extra.Add(NoteCommentStore.RelativeDirectory + "/" + id.ToString("D") + ".json");
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException) { holds = true; readable = false; }
+            if (!holds) continue;
+            // The database knows the note and keeps no comments on it, so they were deleted there and the file missed it
+            // (a write-through that failed, perhaps before a restart): the file is brought in line. A file for a note the
+            // database never had may be the only copy of someone's comments, so it's only reported, like one that can't be read.
+            if (Known(id))
+            {
+                checkedCount++;
+                if (!readable) { failed++; continue; }
+                try { files.Save(Load(id)); rewritten++; }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException) { failed++; }
+                continue;
+            }
+            extra.Add(NoteCommentStore.RelativeDirectory + "/" + id.ToString("D") + ".json");
         }
         return new(checkedCount, rewritten, failed, extra);
     }

@@ -18,8 +18,12 @@ public sealed class LibraryServing
     public DatabaseLibraryStore? DatabaseStore { get; init; }
     public DatabaseCommentFiles? DatabaseComments { get; init; }
     public FileImport? Import { get; init; }
-    /// <summary>Why the store serving isn't the one configured, if it isn't.</summary>
+    /// <summary>Why the store serving isn't the one configured, if it isn't. Stays until the next start.</summary>
     public string? Detail { get; init; }
+    /// <summary>What stopped the startup export check, if anything; the next export check that runs clears it.</summary>
+    public string? Problem { get; init; }
+    /// <summary>The startup export check, when it ran.</summary>
+    public (ExportCheck Notes, ExportCheck Comments, DateTimeOffset At)? StartupCheck { get; init; }
     public bool ServesDatabase => Store == Database;
 }
 
@@ -34,15 +38,28 @@ public sealed class FileImport(NpgsqlDataSource source, LibraryPaths paths, Libr
     private readonly string marker = Path.Combine(paths.Root, ".slate", "database-import-pending");
     public bool Pending => File.Exists(marker);
 
+    /// <summary>
+    /// The comment storage's own lock. The import holds it from reading the comment files to committing, so a comment
+    /// saved meanwhile can't be undone by the older copy the import read.
+    /// </summary>
+    public Lock? CommentLock { get; set; }
+
     // Under the writer lock, so no change commits to the database between the files being read and the import landing.
     public void Run() => files.WithWriterLock(() =>
+    {
+        if (CommentLock is { } held)
+            lock (held) Import();
+        else Import();
+        return 0;
+    });
+
+    private void Import()
     {
         Directory.CreateDirectory(Path.GetDirectoryName(marker)!);
         File.WriteAllText(marker, DateTimeOffset.UtcNow.ToString("O"));
         LibraryMirror.SyncAsync(source, files.Snapshot(), assets.All().Assets, default, comments.All(), importing: true).GetAwaiter().GetResult();
         File.Delete(marker);
-        return 0;
-    });
+    }
 
     /// <summary>Runs a pending import; false if there was one and it failed again.</summary>
     public bool Settle(ILogger logger)
@@ -86,38 +103,49 @@ public static class LibraryCutover
             return ServeFiles();
         }
 
+        // Beside the library, never in Git: the database served it when last known. Without the database to say otherwise,
+        // the files can't be trusted to hold its latest changes.
+        var serves = Path.Combine(paths.Root, ".slate", "database-serves");
         string? stored;
         bool hadBulk;
-        try { (stored, hadBulk) = Recorded(source, files.LibraryId, wanted == LibraryServing.Database ? patience ?? TimeSpan.FromMinutes(2) : TimeSpan.FromSeconds(10)); }
+        try { (stored, hadBulk) = Recorded(source, files.LibraryId, patience ?? (wanted == LibraryServing.Database ? TimeSpan.FromMinutes(2) : TimeSpan.FromSeconds(10))); }
         catch (Exception exception) when (wanted == LibraryServing.Files)
         {
+            if (File.Exists(serves))
+                throw new InvalidOperationException("The library database served the library last, and it can't be reached to bring the files up to date, " +
+                    "so the files can't serve yet: they may be missing its latest changes. Start again once the database is back.", exception);
             logger.LogWarning("The library database couldn't be reached, so whether it served the library last couldn't be checked; the files serve: {Reason}", exception.Message);
             return ServeFiles();
         }
-        if (hadBulk) files.EarlierBulkOperations = id => EarlierBulk(source, id, logger);
+        // Only this library's own record counts: a database holding another library answers for none of its operations.
+        if (hadBulk && stored is not null) files.EarlierBulkOperations = id => EarlierBulk(source, id, logger);
 
         var comments = new CommentFiles(paths, git);
         var import = new FileImport(source, paths, files, assets, comments);
         var store = new DatabaseLibraryStore(source, paths, files, import.Run, assets);
         var databaseComments = new DatabaseCommentFiles(source, comments);
-        LibraryServing ServeDatabase(string? detail = null) =>
-            new() { Store = LibraryServing.Database, Library = store, DatabaseStore = store, DatabaseComments = databaseComments, Import = import, Detail = detail };
+        import.CommentLock = databaseComments.Lock;
+        LibraryServing ServeDatabase(string? detail = null, string? problem = null, (ExportCheck, ExportCheck, DateTimeOffset)? check = null)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(serves)!);
+            File.WriteAllText(serves, DateTimeOffset.UtcNow.ToString("O"));
+            return new() { Store = LibraryServing.Database, Library = store, DatabaseStore = store, DatabaseComments = databaseComments, Import = import, Detail = detail, Problem = problem, StartupCheck = check };
+        }
 
         if (wanted == LibraryServing.Database && stored == LibraryServing.Database)
         {
-            if (!import.Settle(logger)) return ServeDatabase("Changes made to the files outside Slate are waiting to be taken into the database; the export check waits for them.");
             // The library is served whatever the check finds; a file it can't read only stops the check until it's fixed.
             try
             {
-                var notes = store.VerifyExport();
-                var threads = databaseComments.VerifyFiles();
+                if (CheckFiles(files, import, store, databaseComments, logger) is not var (notes, threads))
+                    return ServeDatabase(problem: "Changes made to the files outside Slate are waiting to be taken into the database; the export check waits for them.");
                 logger.LogInformation("The database serves the library. Startup export check: {Notes}; comments: {Comments}.", Describe(notes), Describe(threads));
-                return ServeDatabase();
+                return ServeDatabase(check: (notes, threads, DateTimeOffset.UtcNow));
             }
             catch (Exception exception) when (Unchecked(exception))
             {
                 logger.LogWarning(exception, "The startup export check couldn't run; the database serves, and the check tries again every minute.");
-                return ServeDatabase("The export check couldn't read the files: " + exception.Message);
+                return ServeDatabase(problem: "The export check couldn't read the files: " + exception.Message);
             }
         }
 
@@ -140,23 +168,28 @@ public static class LibraryCutover
                     return ServeFiles(reason);
                 }
                 Record(source, files.LibraryId, LibraryServing.Database);
+                files.EarlierBulkOperations = null;
                 logger.LogWarning("The library switched to the database: {Notes} notes, {Folders} folders and {Reads} reads checked against the files.", snapshot.Notes.Count, snapshot.Folders.Count, reads);
                 return ServeDatabase();
             }
-            catch (MirrorRefusedException exception)
+            catch (Exception exception) when (Unchecked(exception))
             {
+                // A comment file or note that can't be read, or the database failing partway: nothing switched.
                 var reason = "The first switch to the database was refused: " + exception.Message + " The files serve.";
-                logger.LogCritical("{Reason}", reason);
+                logger.LogCritical(exception, "{Reason}", reason);
                 return ServeFiles(reason);
             }
         }
 
         if (stored == LibraryServing.Database)
         {
-            if (!import.Settle(logger))
-                return ServeDatabase("Switching back to the files was refused: changes made to the files outside Slate are still waiting to be taken into the database. The database serves.");
             ExportCheck notes, threads;
-            try { (notes, threads) = (store.VerifyExport(), databaseComments.VerifyFiles()); }
+            try
+            {
+                if (CheckFiles(files, import, store, databaseComments, logger) is not var (checkedNotes, checkedThreads))
+                    return ServeDatabase("Switching back to the files was refused: changes made to the files outside Slate are still waiting to be taken into the database. The database serves.");
+                (notes, threads) = (checkedNotes, checkedThreads);
+            }
             catch (Exception exception) when (Unchecked(exception))
             {
                 var reason = "Switching back to the files was refused: the files couldn't be checked (" + exception.Message + "). The database serves.";
@@ -171,12 +204,22 @@ public static class LibraryCutover
                 return ServeDatabase(reason);
             }
             Record(source, files.LibraryId, LibraryServing.Files);
+            File.Delete(serves);
             files.EarlierBulkOperations ??= id => EarlierBulk(source, id, logger);
             logger.LogWarning("The library switched back to the files, brought up to date from the database: {Notes}; comments: {Comments}.", Describe(notes), Describe(threads));
             return ServeFiles();
         }
+        File.Delete(serves);
         return ServeFiles();
     }
+
+    /// <summary>
+    /// Takes in any outside change to the files still waiting, then brings the files up to date from the database, all
+    /// under the writer lock, so no outside change can arrive between the two and be written over. Null when the
+    /// waiting change still can't be taken in (the files are then left as they are).
+    /// </summary>
+    internal static (ExportCheck Notes, ExportCheck Comments)? CheckFiles(LibraryStore files, FileImport import, DatabaseLibraryStore store, DatabaseCommentFiles comments, ILogger logger) =>
+        files.WithWriterLock<(ExportCheck, ExportCheck)?>(() => import.Settle(logger) ? (store.VerifyExport(), comments.VerifyFiles()) : null);
 
     // What can stop an export check: a file it can't read or reread (the library's own checks refuse it), or the database.
     internal static bool Unchecked(Exception exception) =>
@@ -193,14 +236,22 @@ public static class LibraryCutover
         var delay = TimeSpan.FromSeconds(1);
         while (true)
         {
+            // Each try, the migration lock included, gets only the time left.
+            var left = until - DateTimeOffset.UtcNow;
+            if (left <= TimeSpan.Zero) throw new TimeoutException("The library database didn't answer in time.");
+            using var deadline = new CancellationTokenSource(left);
             try
             {
-                DatabaseMigrator.MigrateAsync(source).GetAwaiter().GetResult();
+                DatabaseMigrator.MigrateAsync(source, deadline.Token).GetAwaiter().GetResult();
                 using var command = source.CreateCommand("select (select store from library where id = @id), exists (select 1 from bulk_operations)");
                 command.Parameters.AddWithValue("id", libraryId);
-                using var reader = command.ExecuteReader();
+                using var reader = command.ExecuteReaderAsync(deadline.Token).GetAwaiter().GetResult();
                 reader.Read();
                 return (reader.IsDBNull(0) ? null : reader.GetString(0), reader.GetBoolean(1));
+            }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+            {
+                throw new TimeoutException("The library database didn't answer in time.");
             }
             catch (Exception exception) when (exception is NpgsqlException or System.Net.Sockets.SocketException or TimeoutException && DateTimeOffset.UtcNow + delay < until)
             {
@@ -230,15 +281,15 @@ public static class LibraryCutover
         transaction.Commit();
     }
 
-    // A database that can't be reached can't say; the operation ID is then treated as unused, which only matters for an
-    // ID the database store took, and the file store refuses one it took itself either way.
+    // A database that can't be reached can't say whether it took the operation ID, so the request fails (503) rather
+    // than treating the ID as unused: a new operation under it would hide the earlier one for good.
     private static (BulkPreview Preview, string State)? EarlierBulk(NpgsqlDataSource source, Guid id, ILogger logger)
     {
         try { return DatabaseLibraryStore.EarlierBulkOperation(source, id); }
         catch (Exception exception) when (exception is NpgsqlException or System.Net.Sockets.SocketException or TimeoutException)
         {
             logger.LogWarning("Couldn't check the database for an earlier bulk operation {Id}: {Reason}", id, exception.Message);
-            return null;
+            throw new InvalidOperationException("The library database couldn't be reached to check this bulk operation; try again shortly.", exception);
         }
     }
 
@@ -263,7 +314,9 @@ public sealed class ExportCheckService(LibraryServing serving, ILogger<ExportChe
 {
     private static readonly TimeSpan Interval = TimeSpan.FromMinutes(1);
     private readonly Lock gate = new();
-    private StoreStatus status = new(serving.Store, serving.Detail, null, null, null, 0, 0);
+    private StoreStatus status = new(serving.Store, serving.Detail ?? serving.Problem,
+        serving.StartupCheck is { } check ? Trim(check.Notes) : null, serving.StartupCheck is { } startup ? Trim(startup.Comments) : null,
+        serving.StartupCheck?.At, 0, 0);
 
     public StoreStatus Status { get { lock (gate) return status; } }
 
@@ -271,13 +324,11 @@ public sealed class ExportCheckService(LibraryServing serving, ILogger<ExportChe
     {
         if (serving is not { DatabaseStore: { } store, DatabaseComments: { } comments, Import: { } import })
             return Status;
-        if (!import.Settle(logger))
+        if (LibraryCutover.CheckFiles(store.Files, import, store, comments, logger) is not var (notes, threads))
         {
             Set(Status with { Detail = "Changes made to the files outside Slate are waiting to be taken into the database; the export check waits for them." });
             return Status;
         }
-        var notes = store.VerifyExport();
-        var threads = comments.VerifyFiles();
         if (notes.Failed > 0 || threads.Failed > 0)
             logger.LogWarning("The export check couldn't repair {Notes} notes or folders and {Comments} comment files.", notes.Failed, threads.Failed);
         Set(new(serving.Store, serving.Detail, Trim(notes), Trim(threads), DateTimeOffset.UtcNow, store.ExportFailures, comments.ExportFailures));

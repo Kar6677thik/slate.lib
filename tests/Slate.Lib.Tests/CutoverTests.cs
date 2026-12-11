@@ -178,4 +178,70 @@ public sealed class CutoverStoreContractTests : IDisposable
         Assert.Contains("Pulled from Git.", File.ReadAllText(path));
         Assert.Equal(2L, await setup.Db.ScalarAsync<long>($"select max(revision) from item_versions where item_id = '{fixture.NoteId}'"));
     }
+
+    [Fact]
+    public async Task SwitchingBackRemovesWhatTheDatabaseDeletedWhenTheFilesMissedIt()
+    {
+        if (TestDatabase.Server is null) return;
+        using var fixture = new TestLibrary();
+        var setup = Start(fixture);
+        var serving = Boot(setup, "database");
+        var database = serving.Library;
+        var gone = database.CreateNote(new("Empty", "Gone", InitialMarkdown: "# Gone\n\nDeleted while the database served.\n"));
+        var comments = new NoteCommentStore(setup.Paths, database, null, serving.DatabaseComments);
+        var thread = comments.Create(fixture.NoteId, new(new(CommentAnchor.Page), "Resolved and removed later."));
+        var commentFile = Path.Combine(fixture.Root, ".slate", "comments", fixture.NoteId.ToString("D") + ".json");
+        var withThread = File.ReadAllText(commentFile);
+        var noteFile = File.ReadAllText(Disk(setup, "Empty/Gone.md"));
+        database.Delete(new("Empty/Gone.md", false));
+        comments.DeleteComment(fixture.NoteId, thread.Id, thread.Comments[0].Id);
+        // Both deletes committed, but the files missed them (a write-through that failed just before a restart).
+        File.WriteAllText(Disk(setup, "Empty/Gone.md"), noteFile);
+        File.WriteAllText(commentFile, withThread);
+        // A note the database never had is someone's work: it stays.
+        fixture.Write("Empty/Unknown.md", $"---\nid: {Guid.NewGuid()}\n---\n# Unknown\n");
+
+        var back = Boot(setup, "files");
+        Assert.False(back.ServesDatabase, back.Detail);
+        Assert.False(File.Exists(Disk(setup, "Empty/Gone.md")));
+        Assert.Throws<FileNotFoundException>(() => back.Library.Read(gone.Id));
+        Assert.Empty(new NoteCommentStore(setup.Paths, back.Library).Read(fixture.NoteId).Threads);
+        Assert.True(File.Exists(Disk(setup, "Empty/Unknown.md")));
+    }
+
+    [Fact]
+    public void AFirstSwitchThatCantReadTheCommentsLeavesTheFilesServing()
+    {
+        if (TestDatabase.Server is null) return;
+        using var fixture = new TestLibrary();
+        var setup = Start(fixture);
+        var folder = Path.Combine(fixture.Root, ".slate", "comments");
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, fixture.NoteId.ToString("D") + ".json"), "{ not json");
+
+        var serving = Boot(setup, "database");
+        Assert.False(serving.ServesDatabase);
+        Assert.Contains("refused", serving.Detail);
+    }
+
+    [Fact]
+    public async Task FilesDontServeWhileTheDatabaseThatServedLastCantBeReached()
+    {
+        if (TestDatabase.Server is null) return;
+        using var fixture = new TestLibrary();
+        var setup = Start(fixture);
+        Assert.True(Boot(setup, "database").ServesDatabase);
+
+        await using var unreachable = new SlateDatabase("Host=127.0.0.1;Port=1;Timeout=1;Pooling=false");
+        var files = new LibraryStore(setup.Paths, null, null, null, setup.Assets);
+        var refused = Assert.Throws<InvalidOperationException>(() =>
+            LibraryCutover.Decide("files", unreachable, setup.Paths, files, setup.Assets, null, NullLogger.Instance, TimeSpan.FromSeconds(2)));
+        Assert.Contains("served the library last", refused.Message);
+
+        // Once it's back and has brought the files up to date, they serve, and a later start needs no database.
+        Assert.False(Boot(setup, "files").ServesDatabase);
+        var later = LibraryCutover.Decide("files", unreachable, setup.Paths, new LibraryStore(setup.Paths, null, null, null, setup.Assets), setup.Assets, null,
+            NullLogger.Instance, TimeSpan.FromSeconds(2));
+        Assert.False(later.ServesDatabase);
+    }
 }
