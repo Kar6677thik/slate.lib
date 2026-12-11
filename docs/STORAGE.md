@@ -40,7 +40,7 @@ While the Markdown library is still the source of truth, the API keeps a copy of
 - **An incomplete library is never copied.** If rereading the library fails partway, the list of notes is incomplete until a reread succeeds. Runs fail in that time, rather than copying the partial list and deleting the rest from the database.
 - **Names the database can't tell apart.** The library compares names ignoring case the way .NET does; the database's unique indexes use its own `lower()`, which in a Unicode-aware locale can fold two of those names into one (the theta symbol `ϴ` and `θ`). A run looks for such pairs first and, if there are any, fails with their names before changing anything. Rename one of each.
 - **One library per database.** If the database already holds a different library (another `library` row), the copy stops before changing anything and `mirror.state` is `Failed` with the reason. Point Slate at an empty database or at that library's own.
-- **Notes with a NUL character.** Postgres text can't hold NUL, so a note with one (only an outside edit can make one; Slate refuses to save it) is left out of the copy and reported. While it's left out, its row and its `item_versions` rows in the copy are gone; once the NUL is removed, the next run copies it again with a fresh history. That's deliberate: until cutover, Git holds every note's real history, and the copy's `item_versions` only record the changes the mirror saw. Restoring an older version that has one drops the NUL. A YAML escape that decodes to NUL (`title: "E\0x"`) is different: Slate drops the NUL when it reads the front matter, so the title is `Ex` everywhere (and a value that was only NULs counts as absent), and the note is copied like any other.
+- **Notes with a NUL character.** Postgres text can't hold NUL, so a note with one (only an outside edit can make one; Slate refuses to save it) is left out of the copy and reported. While it's left out, its row in the copy is gone (its `item_versions` rows stay); once the NUL is removed, the next run copies it again, numbering on from its earlier versions. Until cutover, Git holds every note's real history, and the copy's `item_versions` only record the changes the mirror saw. Restoring an older version that has one drops the NUL. A YAML escape that decodes to NUL (`title: "E\0x"`) is different: Slate drops the NUL when it reads the front matter, so the title is `Ex` everywhere (and a value that was only NULs counts as absent), and the note is copied like any other.
 - **Failure reasons.** `mirror.detail` shows a reason as is only when it is one of the mirror's own (a different library, an incomplete reread). Any other failure shows a general message, and the details, which can name server paths, go to the server log.
 - **Turning it off.** Set `Database__Mirror=false`. The copy stays in the database, unused.
 - **Not yet copied.** Comments, share links, notifications and devices still live in their files. They move at cutover.
@@ -65,7 +65,7 @@ How it's kept safe:
 The work lands in small pull requests, each safe to deploy alone:
 1. The `ILibraryStore` seam (done).
 2. A contract test suite (`tests/Slate.Lib.Tests/LibraryStoreContract.cs`) that runs against the file store now, and against both later (done).
-3. A schema change: deleting a note keeps its versions, comments and shares (they come back on recovery); folder shares fit the `shares` table; tables for bulk operations and replay receipts; the library records which store is serving.
+3. A schema change (migration 0003): deleting a note keeps its versions, comment threads and share links, since a deleted note can be recovered; the library records which store serves it, and the copy from the files stops once that's the database (done). The table changes comments, shares, bulk operations and replay need come with those steps.
 4. Database reads, compared against file reads in production before anything depends on them.
 5. Database writes.
 6. Bulk operations and replay.
@@ -83,7 +83,7 @@ The work lands in small pull requests, each safe to deploy alone:
 - If the database's schema is newer than the build, the API refuses to touch it (`Incompatible`). This stops an old image from running against a newer schema after a rollback.
 - Never edit a migration that has shipped. Add a new one instead.
 
-## Schema (migrations 0001 and 0002)
+## Schema (migrations 0001 to 0003)
 
 - **`items`** holds every library entry. `kind` is `note`, `image`, `file`, `table` or `sheet`. Other columns:
   - `path` is unique, ignoring case. `folder` is generated from `path`.
@@ -92,7 +92,8 @@ The work lands in small pull requests, each safe to deploy alone:
   - `revision`, `created_at` and `updated_at`.
   - `search` is a generated full-text vector: the title has weight A, the body weight C. Postgres caps one at 1 MB, so for a note whose full vector would be larger, `slate_search_vector` (migration 0002) indexes the title and the first 100,000 characters of the body instead.
   - Indexes: full text (GIN), title trigrams for fuzzy matching, a tag index on `front_matter->'tags'`, and `updated_at`.
-- **`item_versions`** keeps earlier revisions of an item. Deleting the item deletes them.
+- **`item_versions`** keeps earlier revisions of an item. Deleting the item keeps them (migration 0003), and the same goes for its comment threads and share links, so a recovered note gets them back. A note that comes back numbers its revisions on from the ones it kept.
+- **`library.store`** says which store serves the library: `files` (the default; the database holds a checked copy) or `database` (after the cutover, with `cutover_at`). While it's `database`, the copy from the files refuses to run.
 - **`folders`** holds folder paths, including empty folders. A check rejects leading, trailing or doubled slashes.
 - **`comment_threads`** and **`comments`** hold review comments. A comment's author is a `user` or an `agent`.
 - **`shares`** holds share links. Only a hash of each token is stored.

@@ -302,6 +302,52 @@ public sealed class MirrorTests
     }
 
     [Fact]
+    public async Task ADeletedNoteKeepsItsVersionsAndCarriesOnFromThemWhenItComesBack()
+    {
+        if (TestDatabase.Server is null) return;
+        await using var db = await TestDatabase.CreateAsync();
+        await DatabaseMigrator.MigrateAsync(db.Source);
+        using var fixture = new TestLibrary();
+        var library = new LibraryStore(new LibraryPaths(fixture.Root));
+        await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []);
+        var note = library.Read(fixture.NoteId);
+        library.Update(note.Id, new(note.Markdown + "\nSecond.", note.Revision));
+        await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []);
+        var source = library.Read(fixture.NoteId).Markdown;
+
+        library.Delete(new(note.Path, false));
+        Assert.Equal(1, (await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), [])).Deleted);
+        Assert.Equal(2L, await db.ScalarAsync<long>($"select count(*) from item_versions where item_id = '{fixture.NoteId}'"));
+
+        // Recovered with the same id: a new row, numbered after the versions it kept.
+        fixture.Write(note.Path, source);
+        library.Refresh();
+        var run = await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []);
+        Assert.Equal((1, 0), (run.Inserted, run.Updated));
+        Assert.Equal(3L, await db.ScalarAsync<long>($"select revision from items where id = '{fixture.NoteId}'"));
+        Assert.Equal([1L, 2L, 3L], await db.ListAsync<long>($"select revision from item_versions where item_id = '{fixture.NoteId}' order by revision"));
+        Assert.True((await Compare(db, library)).Matches);
+    }
+
+    [Fact]
+    public async Task OnceTheDatabaseServesTheLibraryTheCopyFromTheFilesStops()
+    {
+        if (TestDatabase.Server is null) return;
+        await using var db = await TestDatabase.CreateAsync();
+        await DatabaseMigrator.MigrateAsync(db.Source);
+        using var fixture = new TestLibrary();
+        var library = new LibraryStore(new LibraryPaths(fixture.Root));
+        await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []);
+        Assert.Equal("files", await db.ScalarAsync<string>("select store from library"));
+
+        await db.ExecuteAsync("update library set store = 'database', cutover_at = now()");
+        library.Delete(new("Science/Databases/Note.md", false));
+        var refused = await Assert.ThrowsAsync<MirrorRefusedException>(() => LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []));
+        Assert.Contains("serves the library", refused.Message);
+        Assert.Equal(1L, await db.ScalarAsync<long>("select count(*) from items"));
+    }
+
+    [Fact]
     public async Task ADatabaseHoldingAnotherLibraryIsLeftAlone()
     {
         if (TestDatabase.Server is null) return;
