@@ -10,12 +10,43 @@ namespace Slate.Lib.Api;
 /// the Library like notes. The note's Markdown is never changed. Files are read on demand, so a Git import is picked
 /// up without a cache to invalidate.
 /// </summary>
-public sealed class NoteCommentStore(LibraryPaths paths, ILibraryStore library, GitSyncService? git = null)
+public sealed class NoteCommentStore(LibraryPaths paths, ILibraryStore library, GitSyncService? git = null, ICommentFiles? commentStorage = null)
 {
     public const string RelativeDirectory = ".slate/comments";
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
     private static readonly UTF8Encoding Utf8 = new(false, true);
     private readonly Lock gate = new();
+    // Where each note's comments are kept: its file (the default), or the database (phase 3, step 8 of docs/STORAGE.md),
+    // which writes each change through to the file. What a change does is decided here either way.
+    private readonly ICommentFiles storage = commentStorage ?? new CommentFiles(paths, git);
+
+    /// <summary>The time a comment change records, to the microsecond, which is what the database keeps.</summary>
+    internal static DateTimeOffset Now()
+    {
+        var now = DateTimeOffset.UtcNow;
+        return now.AddTicks(-(now.UtcTicks % 10));
+    }
+
+    /// <summary>
+    /// A comment file as the database keeps it: every time in UTC and to the microsecond. Files written before the database
+    /// kept comments can hold finer times, so files and database copies are compared in this form.
+    /// </summary>
+    internal static NoteCommentFile Normalize(NoteCommentFile file)
+    {
+        static DateTimeOffset Time(DateTimeOffset value) { var utc = value.ToUniversalTime(); return utc.AddTicks(-(utc.UtcTicks % 10)); }
+        static DateTimeOffset? Maybe(DateTimeOffset? value) => value is { } time ? Time(time) : null;
+        return file with
+        {
+            Threads = [.. file.Threads.Select(thread => thread with
+            {
+                CreatedAt = Time(thread.CreatedAt), UpdatedAt = Time(thread.UpdatedAt), ResolvedAt = Maybe(thread.ResolvedAt), HiddenAt = Maybe(thread.HiddenAt),
+                Comments = [.. thread.Comments.Select(comment => comment with { CreatedAt = Time(comment.CreatedAt) })],
+            })],
+        };
+    }
+
+    /// <summary>Whether two copies of a note's comments hold the same thing, once both are in the database's form.</summary>
+    internal static bool Same(NoteCommentFile a, NoteCommentFile b) => Serialize(Normalize(a)) == Serialize(Normalize(b));
 
     public static bool IsCommentPath(string relative) =>
         relative.StartsWith(RelativeDirectory + "/", StringComparison.Ordinal) &&
@@ -80,7 +111,7 @@ public sealed class NoteCommentStore(LibraryPaths paths, ILibraryStore library, 
         {
             var file = Load(noteId);
             if (file.Threads.Count >= CommentLimits.MaxThreadsPerNote) throw new LibraryConflictException("This note has reached its comment limit.");
-            var now = DateTimeOffset.UtcNow;
+            var now = Now();
             var thread = new CommentThread(Guid.NewGuid(), anchor, CommentThread.Open, now, now, null, [new(Guid.NewGuid(), author, body, now)]);
             Save(file with { Threads = [.. file.Threads, thread] });
             return View(note, thread);
@@ -97,14 +128,14 @@ public sealed class NoteCommentStore(LibraryPaths paths, ILibraryStore library, 
         if (request.LinkedNoteId is { } linkedId)
         {
             var target = library.Read(linkedId);
-            linked = new(target.Id, target.Title, target.Path);
+            linked = new(target.Id, target.Title.Replace("\0", "", StringComparison.Ordinal), target.Path);
         }
         lock (gate)
         {
             var file = Load(noteId);
             var thread = Find(file, threadId);
             if (thread.Comments.Count >= CommentLimits.MaxCommentsPerThread) throw new LibraryConflictException("This thread has reached its reply limit.");
-            var now = DateTimeOffset.UtcNow;
+            var now = Now();
             var updated = thread with
             {
                 Comments = [.. thread.Comments, new(Guid.NewGuid(), author, body, now, linked)],
@@ -129,7 +160,7 @@ public sealed class NoteCommentStore(LibraryPaths paths, ILibraryStore library, 
         {
             var file = Load(noteId);
             var thread = Find(file, threadId);
-            var now = DateTimeOffset.UtcNow;
+            var now = Now();
             var updated = thread with { Status = status, UpdatedAt = now, ResolvedAt = status == CommentThread.Resolved ? now : null };
             Save(Replace(file, updated));
             return View(note, updated);
@@ -145,7 +176,7 @@ public sealed class NoteCommentStore(LibraryPaths paths, ILibraryStore library, 
         {
             var file = Load(noteId);
             var thread = Find(file, threadId);
-            var updated = thread with { Hidden = request.Hidden, HiddenAt = request.Hidden ? DateTimeOffset.UtcNow : null };
+            var updated = thread with { Hidden = request.Hidden, HiddenAt = request.Hidden ? Now() : null };
             Save(Replace(file, updated));
             return View(note, updated);
         }
@@ -162,7 +193,7 @@ public sealed class NoteCommentStore(LibraryPaths paths, ILibraryStore library, 
             var index = thread.Comments.ToList().FindIndex(comment => comment.Id == commentId);
             if (index < 0) throw new FileNotFoundException("The comment does not exist.");
             if (index == 0) Save(file with { Threads = file.Threads.Where(item => item.Id != threadId).ToArray() });
-            else Save(Replace(file, thread with { Comments = thread.Comments.Where(comment => comment.Id != commentId).ToArray(), UpdatedAt = DateTimeOffset.UtcNow }));
+            else Save(Replace(file, thread with { Comments = thread.Comments.Where(comment => comment.Id != commentId).ToArray(), UpdatedAt = Now() }));
         }
     }
 
@@ -175,9 +206,8 @@ public sealed class NoteCommentStore(LibraryPaths paths, ILibraryStore library, 
         var items = new List<CommentInboxItem>();
         lock (gate)
         {
-            foreach (var relative in Discover(paths.Root))
+            foreach (var noteId in storage.NoteIds())
             {
-                var noteId = Guid.Parse(relative[(RelativeDirectory.Length + 1)..^5]);
                 LibraryNote note;
                 try { note = library.Read(noteId); }
                 catch (FileNotFoundException) { continue; } // The note was deleted; its comments stay in history only.
@@ -222,51 +252,21 @@ public sealed class NoteCommentStore(LibraryPaths paths, ILibraryStore library, 
     private static NoteCommentFile Replace(NoteCommentFile file, CommentThread updated) =>
         file with { Threads = file.Threads.Select(thread => thread.Id == updated.Id ? updated : thread).ToArray() };
 
-    private string FilePath(Guid noteId)
-    {
-        var directory = Path.Combine(paths.Root, ".slate", "comments");
-        LibraryPaths.RejectLink(Path.Combine(paths.Root, ".slate"));
-        LibraryPaths.RejectLink(directory);
-        var file = Path.Combine(directory, noteId.ToString("D") + ".json");
-        LibraryPaths.RejectLink(file);
-        return file;
-    }
-
-    private NoteCommentFile Load(Guid noteId)
-    {
-        var file = FilePath(noteId);
-        if (!File.Exists(file)) return new(CommentLimits.SchemaVersion, noteId, []);
-        var bytes = File.ReadAllBytes(file);
-        if (bytes.Length > CommentLimits.MaxFileBytes) throw new InvalidDataException("A comment file exceeds 1 MiB.");
-        string json;
-        try { json = Utf8.GetString(bytes); }
-        catch (DecoderFallbackException exception) { throw new InvalidDataException("A comment file must be UTF-8.", exception); }
-        return Parse(json, noteId);
-    }
+    private NoteCommentFile Load(Guid noteId) => storage.Load(noteId);
 
     private void Save(NoteCommentFile file)
     {
-        var json = JsonSerializer.Serialize(file, Json) + "\n";
-        if (Utf8.GetByteCount(json) > CommentLimits.MaxFileBytes) throw new LibraryConflictException("This note's comments exceed the storage limit.");
-        var destination = FilePath(file.NoteId);
-        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-        var temp = Path.Combine(Path.GetDirectoryName(destination)!, ".slate-tmp-" + Guid.NewGuid().ToString("N"));
-        try
-        {
-            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                stream.Write(Utf8.GetBytes(json));
-                stream.Flush(true);
-            }
-            File.Move(temp, destination, true);
-        }
-        finally { if (File.Exists(temp)) File.Delete(temp); }
-        git?.MarkPending();
+        if (Utf8.GetByteCount(Serialize(file)) > CommentLimits.MaxFileBytes) throw new LibraryConflictException("This note's comments exceed the storage limit.");
+        storage.Save(file);
     }
+
+    /// <summary>A comment file's JSON, exactly as it's written to disk.</summary>
+    public static string Serialize(NoteCommentFile file) => JsonSerializer.Serialize(file, Json) + "\n";
 
     private static string Body(string? value, bool allowEmpty = false)
     {
-        var body = (value ?? "").Trim().Replace("\r\n", "\n");
+        // A NUL character can't be kept in the database (or shown), so it's dropped.
+        var body = (value ?? "").Replace("\0", "", StringComparison.Ordinal).Trim().Replace("\r\n", "\n");
         if (body.Length == 0 && !allowEmpty) throw new ArgumentException("A comment needs text.");
         if (body.Length > CommentLimits.MaxBodyCharacters) throw new ArgumentException($"A comment is limited to {CommentLimits.MaxBodyCharacters} characters.");
         return body;
@@ -292,10 +292,10 @@ public sealed class NoteCommentStore(LibraryPaths paths, ILibraryStore library, 
     {
         if (anchor.Kind == CommentAnchor.Page) return new(CommentAnchor.Page);
         if (anchor.Kind != CommentAnchor.Text) throw new ArgumentException("Anchor kind must be page or text.");
-        var exact = (anchor.Exact ?? "").Trim();
+        var exact = (anchor.Exact ?? "").Replace("\0", "", StringComparison.Ordinal).Trim();
         if (exact.Length == 0) throw new ArgumentException("A text anchor needs the selected passage.");
         if (exact.Length > CommentLimits.MaxQuoteCharacters) throw new ArgumentException($"A selected passage is limited to {CommentLimits.MaxQuoteCharacters} characters.");
-        var prefix = anchor.Prefix ?? ""; var suffix = anchor.Suffix ?? "";
+        var prefix = (anchor.Prefix ?? "").Replace("\0", "", StringComparison.Ordinal); var suffix = (anchor.Suffix ?? "").Replace("\0", "", StringComparison.Ordinal);
         if (prefix.Length > CommentLimits.MaxContextCharacters) prefix = prefix[^CommentLimits.MaxContextCharacters..];
         if (suffix.Length > CommentLimits.MaxContextCharacters) suffix = suffix[..CommentLimits.MaxContextCharacters];
         return new(CommentAnchor.Text, exact, prefix, suffix);
@@ -307,5 +307,92 @@ public sealed class NoteCommentStore(LibraryPaths paths, ILibraryStore library, 
         if (anchor.Kind != CommentAnchor.Text || string.IsNullOrWhiteSpace(anchor.Exact) || anchor.Exact.Length > CommentLimits.MaxQuoteCharacters ||
             (anchor.Prefix?.Length ?? 0) > CommentLimits.MaxContextCharacters || (anchor.Suffix?.Length ?? 0) > CommentLimits.MaxContextCharacters)
             throw new InvalidDataException("A comment anchor is invalid.");
+    }
+}
+
+/// <summary>Where each note's comments are kept, as whole comment files: on disk, or in the database.</summary>
+public interface ICommentFiles
+{
+    /// <summary>A note's comments; none yet is an empty file.</summary>
+    NoteCommentFile Load(Guid noteId);
+
+    /// <summary>Replaces a note's comments. The size limit has been checked.</summary>
+    void Save(NoteCommentFile file);
+
+    /// <summary>The notes that have comments kept.</summary>
+    IEnumerable<Guid> NoteIds();
+}
+
+/// <summary>Comments in <c>.slate/comments/{noteId}.json</c>, beside the notes, committed to Git with them.</summary>
+public sealed class CommentFiles(LibraryPaths paths, GitSyncService? git = null) : ICommentFiles
+{
+    private static readonly UTF8Encoding Utf8 = new(false, true);
+
+    public IEnumerable<Guid> NoteIds() =>
+        NoteCommentStore.Discover(paths.Root).Select(relative => Guid.Parse(relative[(NoteCommentStore.RelativeDirectory.Length + 1)..^5]));
+
+    /// <summary>Every comment file, as the copy into the database reads them.</summary>
+    public IReadOnlyList<NoteCommentFile> All() => [.. NoteIds().Select(Load)];
+
+    /// <summary>
+    /// Changes whenever a comment file is added, removed or rewritten (by Slate, a Git import or a hand edit), so the copy
+    /// into the database can tell when to run again without reading every file.
+    /// </summary>
+    public string Version()
+    {
+        var hash = new HashCode();
+        var count = 0;
+        foreach (var relative in NoteCommentStore.Discover(paths.Root).Order(StringComparer.Ordinal))
+        {
+            var info = new FileInfo(Path.Combine(paths.Root, relative));
+            hash.Add(relative);
+            hash.Add(info.Exists ? info.Length : -1);
+            hash.Add(info.Exists ? info.LastWriteTimeUtc.Ticks : 0);
+            count++;
+        }
+        return count + ":" + hash.ToHashCode().ToString("x8");
+    }
+
+    private string FilePath(Guid noteId)
+    {
+        var directory = Path.Combine(paths.Root, ".slate", "comments");
+        LibraryPaths.RejectLink(Path.Combine(paths.Root, ".slate"));
+        LibraryPaths.RejectLink(directory);
+        var file = Path.Combine(directory, noteId.ToString("D") + ".json");
+        LibraryPaths.RejectLink(file);
+        return file;
+    }
+
+    /// <summary>The file's JSON as it is on disk, or null if there's none.</summary>
+    internal string? ReadRaw(Guid noteId)
+    {
+        var file = FilePath(noteId);
+        if (!File.Exists(file)) return null;
+        var bytes = File.ReadAllBytes(file);
+        if (bytes.Length > CommentLimits.MaxFileBytes) throw new InvalidDataException("A comment file exceeds 1 MiB.");
+        try { return Utf8.GetString(bytes); }
+        catch (DecoderFallbackException exception) { throw new InvalidDataException("A comment file must be UTF-8.", exception); }
+    }
+
+    public NoteCommentFile Load(Guid noteId) =>
+        ReadRaw(noteId) is { } json ? NoteCommentStore.Parse(json, noteId) : new(CommentLimits.SchemaVersion, noteId, []);
+
+    public void Save(NoteCommentFile file)
+    {
+        var json = NoteCommentStore.Serialize(file);
+        var destination = FilePath(file.NoteId);
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        var temp = Path.Combine(Path.GetDirectoryName(destination)!, ".slate-tmp-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(Utf8.GetBytes(json));
+                stream.Flush(true);
+            }
+            File.Move(temp, destination, true);
+        }
+        finally { if (File.Exists(temp)) File.Delete(temp); }
+        git?.MarkPending();
     }
 }

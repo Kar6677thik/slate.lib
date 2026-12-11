@@ -1,0 +1,174 @@
+using System.Text.Json;
+using Npgsql;
+using Slate.Lib.Core;
+
+namespace Slate.Lib.Api.Database;
+
+/// <summary>
+/// Comments kept in the database (phase 3, step 8 of docs/STORAGE.md): a note's threads in <c>comment_threads</c> and
+/// their comments in <c>comments</c>, in the order its file lists them. Each change replaces the note's rows in one
+/// transaction and is then written through to the note's comment file, so Git keeps them as before. A failed write to
+/// the file doesn't undo the change; it's counted, and the export verifier rewrites the file. What a change does is
+/// decided by <see cref="NoteCommentStore"/>, whichever way comments are kept.
+/// </summary>
+public sealed class DatabaseCommentFiles(NpgsqlDataSource source, CommentFiles files) : ICommentFiles
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private long exportFailures;
+
+    /// <summary>Changes committed to the database whose comment file couldn't be written.</summary>
+    public long ExportFailures => Interlocked.Read(ref exportFailures);
+
+    public NoteCommentFile Load(Guid noteId)
+    {
+        using var connection = source.OpenConnection();
+        return Load(connection, null, noteId);
+    }
+
+    public IEnumerable<Guid> NoteIds()
+    {
+        using var connection = source.OpenConnection();
+        using var command = new NpgsqlCommand("select distinct item_id from comment_threads order by item_id", connection);
+        using var reader = command.ExecuteReader();
+        var ids = new List<Guid>();
+        while (reader.Read()) ids.Add(reader.GetGuid(0));
+        return ids;
+    }
+
+    public void Save(NoteCommentFile file)
+    {
+        using (var connection = source.OpenConnection())
+        using (var transaction = connection.BeginTransaction())
+        {
+            Execute(connection, transaction, "select pg_advisory_xact_lock(@key)", ("key", LibraryMirror.LockKey));
+            Replace(connection, transaction, file);
+            transaction.Commit();
+        }
+        try { files.Save(file); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            Interlocked.Increment(ref exportFailures);
+        }
+    }
+
+    /// <summary>Replaces a note's threads and comments with a file's, in the transaction given.</summary>
+    internal static void Replace(NpgsqlConnection connection, NpgsqlTransaction transaction, NoteCommentFile file)
+    {
+        // Comments go with their thread (on delete cascade).
+        Execute(connection, transaction, "delete from comment_threads where item_id = @id", ("id", file.NoteId));
+        for (var t = 0; t < file.Threads.Count; t++)
+        {
+            var thread = file.Threads[t];
+            Execute(connection, transaction, """
+                insert into comment_threads (id, item_id, anchor, status, hidden, hidden_at, created_at, updated_at, resolved_at, position)
+                values (@id, @item, @anchor::jsonb, @status, @hidden, @hidden_at, @created, @updated, @resolved, @position)
+                """, ("id", thread.Id), ("item", file.NoteId), ("anchor", JsonSerializer.Serialize(thread.Anchor, Json)), ("status", thread.Status),
+                ("hidden", thread.Hidden), ("hidden_at", Time(thread.HiddenAt)), ("created", thread.CreatedAt.ToUniversalTime()),
+                ("updated", thread.UpdatedAt.ToUniversalTime()), ("resolved", Time(thread.ResolvedAt)), ("position", t));
+            for (var c = 0; c < thread.Comments.Count; c++)
+            {
+                var comment = thread.Comments[c];
+                Execute(connection, transaction, """
+                    insert into comments (id, thread_id, author_kind, author_name, body, linked_item_id, linked_title, linked_path, created_at, position)
+                    values (@id, @thread, @kind, @name, @body, @linked, @linked_title, @linked_path, @created, @position)
+                    """, ("id", comment.Id), ("thread", thread.Id), ("kind", comment.Author.Kind), ("name", comment.Author.Name), ("body", comment.Body),
+                    ("linked", (object?)comment.LinkedNote?.NoteId ?? DBNull.Value), ("linked_title", (object?)comment.LinkedNote?.Title ?? DBNull.Value),
+                    ("linked_path", (object?)comment.LinkedNote?.Path ?? DBNull.Value), ("created", comment.CreatedAt.ToUniversalTime()), ("position", c));
+            }
+        }
+    }
+
+    /// <summary>A note's comments as the database holds them, in the order of its file.</summary>
+    internal static NoteCommentFile Load(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid noteId)
+    {
+        var threads = new List<(CommentThread Thread, List<NoteComment> Comments)>();
+        var byId = new Dictionary<Guid, List<NoteComment>>();
+        using (var command = new NpgsqlCommand("""
+            select id, anchor::text, status, hidden, hidden_at, created_at, updated_at, resolved_at
+            from comment_threads where item_id = @id order by position, created_at, id
+            """, connection, transaction))
+        {
+            command.Parameters.AddWithValue("id", noteId);
+            using var reader = command.ExecuteReader();
+            while (reader.Read())
+            {
+                var comments = new List<NoteComment>();
+                var thread = new CommentThread(reader.GetGuid(0), JsonSerializer.Deserialize<CommentAnchor>(reader.GetString(1), Json)!, reader.GetString(2),
+                    Offset(reader, 5)!.Value, Offset(reader, 6)!.Value, Offset(reader, 7), comments, reader.GetBoolean(3), Offset(reader, 4));
+                threads.Add((thread, comments));
+                byId[thread.Id] = comments;
+            }
+        }
+        using (var command = new NpgsqlCommand("""
+            select c.id, c.thread_id, c.author_kind, c.author_name, c.body, c.linked_item_id, c.linked_title, c.linked_path, c.created_at
+            from comments c join comment_threads t on t.id = c.thread_id
+            where t.item_id = @id order by c.position, c.created_at, c.id
+            """, connection, transaction))
+        {
+            command.Parameters.AddWithValue("id", noteId);
+            using var reader = command.ExecuteReader();
+            while (reader.Read())
+            {
+                var linked = reader.IsDBNull(5) ? null : new CommentLinkedNote(reader.GetGuid(5), reader.IsDBNull(6) ? null : reader.GetString(6), reader.IsDBNull(7) ? null : reader.GetString(7));
+                byId[reader.GetGuid(1)].Add(new(reader.GetGuid(0), new(reader.GetString(2), reader.GetString(3)), reader.GetString(4), Offset(reader, 8)!.Value, linked));
+            }
+        }
+        return new(CommentLimits.SchemaVersion, noteId, [.. threads.Select(entry => entry.Thread)]);
+    }
+
+    /// <summary>
+    /// The export check for comments: each note's comment file must hold what the database does. A file that differs or
+    /// is missing is rewritten from the database; a file for a note the database has no comments for is left alone and
+    /// reported, since it may hold comments the database never saw.
+    /// </summary>
+    public ExportCheck VerifyFiles()
+    {
+        int checkedCount = 0, rewritten = 0, failed = 0;
+        var extra = new List<string>();
+        var ids = NoteIds().ToHashSet();
+        foreach (var id in ids)
+        {
+            checkedCount++;
+            var stored = Load(id);
+            // Compared as data, not text, so a file that holds the same comments in another layout (or with times finer than
+            // the database keeps) is left as it is. One that can't be read is rewritten.
+            NoteCommentFile? onDisk;
+            try { onDisk = files.ReadRaw(id) is { } json ? NoteCommentStore.Parse(json, id) : null; }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException) { onDisk = null; }
+            if (onDisk is not null && NoteCommentStore.Same(onDisk, stored)) continue;
+            try { files.Save(stored); rewritten++; }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException) { failed++; }
+        }
+        foreach (var id in files.NoteIds())
+        {
+            if (ids.Contains(id)) continue;
+            bool holds;
+            try { holds = files.Load(id).Threads.Count > 0; }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException) { holds = true; }
+            if (holds) extra.Add(NoteCommentStore.RelativeDirectory + "/" + id.ToString("D") + ".json");
+        }
+        return new(checkedCount, rewritten, failed, extra);
+    }
+
+    // Postgres keeps time to the microsecond and in UTC, which is what Slate records (NoteCommentStore.Now).
+    private static DateTimeOffset? Offset(NpgsqlDataReader reader, int column) =>
+        reader.IsDBNull(column) ? null : new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(column), DateTimeKind.Utc));
+
+    private static object Time(DateTimeOffset? value) => value is { } time ? time.ToUniversalTime() : DBNull.Value;
+
+    private static void Execute(NpgsqlConnection connection, NpgsqlTransaction transaction, string sql, params (string Name, object Value)[] parameters)
+    {
+        using var command = new NpgsqlCommand(sql, connection, transaction);
+        foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value);
+        command.ExecuteNonQuery();
+    }
+}
+
+/// <summary>
+/// What an export check found: how many items it checked, how many files it rewrote from the database, how many it
+/// couldn't, and files it found that the database doesn't account for (left alone).
+/// </summary>
+public sealed record ExportCheck(int Checked, int Rewritten, int Failed, IReadOnlyList<string> Extra)
+{
+    public bool Clean => Rewritten == 0 && Failed == 0 && Extra.Count == 0;
+}

@@ -7,7 +7,8 @@ using Slate.Lib.Core;
 namespace Slate.Lib.Api.Database;
 
 /// <summary>What one mirror run changed in the database.</summary>
-public sealed record MirrorRun(int Inserted, int Updated, int Deleted, int Folders, int Assets, int AssetLinks);
+/// <c>Comments</c> counts the notes whose comments were copied again (step 8 of docs/STORAGE.md).
+public sealed record MirrorRun(int Inserted, int Updated, int Deleted, int Folders, int Assets, int AssetLinks, int Comments = 0);
 
 /// <summary>One way the database copy and the Markdown library disagree. <see cref="Kind"/> is missing, extra or different.</summary>
 public sealed record MirrorDifference(string Kind, string What, string Where);
@@ -41,7 +42,12 @@ public static class LibraryMirror
     internal const long LockKey = 0x534C_4154_4502;
     internal const int MaxExamples = 20;
 
-    public static async Task<MirrorRun> SyncAsync(NpgsqlDataSource source, LibrarySnapshot snapshot, IReadOnlyList<AssetMetadata> assets, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Makes the database match the library. With <paramref name="comments"/> (every comment file), each note's comments
+    /// are made to match too; without, the comment tables are left as they are.
+    /// </summary>
+    public static async Task<MirrorRun> SyncAsync(NpgsqlDataSource source, LibrarySnapshot snapshot, IReadOnlyList<AssetMetadata> assets, CancellationToken cancellationToken = default,
+        IReadOnlyList<NoteCommentFile>? comments = null)
     {
         await using var connection = await source.OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -161,8 +167,28 @@ public static class LibraryMirror
         await Execute(connection, transaction, "insert into item_assets (item_id, asset_id) select * from unnest(@items::uuid[], @assets::uuid[]) on conflict do nothing",
             cancellationToken, ("items", linkItems), ("assets", linkAssets));
 
+        var commentsCopied = 0;
+        if (comments is not null)
+        {
+            // A file with a NUL character can't be stored either; it's left out and the check reports it. A file whose
+            // thread or comment ids another file also uses (copied by hand) would fail the copy on the database's keys, so
+            // it's found first and named.
+            var kept = comments.Where(file => file.Threads.Count > 0 && !HasNul(file)).ToList();
+            var reused = kept.SelectMany(file => file.Threads.SelectMany(thread => thread.Comments.Select(comment => comment.Id).Prepend(thread.Id)))
+                .GroupBy(id => id).Where(group => group.Count() > 1).Select(group => group.Key.ToString("D")).Take(3).ToList();
+            if (reused.Count > 0)
+                throw new MirrorRefusedException($"More than one comment file uses these thread or comment ids: {string.Join(", ", reused)}. Remove the copies; nothing was copied.");
+            await Execute(connection, transaction, "delete from comment_threads where not (item_id = any(@ids))", cancellationToken, ("ids", kept.Select(file => file.NoteId).ToArray()));
+            foreach (var file in kept)
+            {
+                if (NoteCommentStore.Same(DatabaseCommentFiles.Load(connection, transaction, file.NoteId), file)) continue;
+                DatabaseCommentFiles.Replace(connection, transaction, NoteCommentStore.Normalize(file));
+                commentsCopied++;
+            }
+        }
+
         await transaction.CommitAsync(cancellationToken);
-        return new(inserted, updated, deleted, folders.Length, assets.Count, links.Count);
+        return new(inserted, updated, deleted, folders.Length, assets.Count, links.Count, commentsCopied);
     }
 
     /// <summary>
@@ -171,7 +197,7 @@ public static class LibraryMirror
     /// against <paramref name="list"/>, the library's own listing.
     /// </summary>
     public static async Task<MirrorComparison> CompareAsync(NpgsqlDataSource source, LibrarySnapshot snapshot, IReadOnlyList<AssetMetadata> assets,
-        Func<string, IReadOnlyList<LibraryEntry>> list, CancellationToken cancellationToken = default)
+        Func<string, IReadOnlyList<LibraryEntry>> list, CancellationToken cancellationToken = default, IReadOnlyList<NoteCommentFile>? comments = null)
     {
         var differences = new List<MirrorDifference>();
         int missing = 0, extra = 0, different = 0;
@@ -244,6 +270,23 @@ public static class LibraryMirror
             // Pages are cut from this order, so it has to match too, not just the set of entries.
             if (actual.Count == 0 && ordered.Count == expected.Count && !ordered.Select(e => e.Path).SequenceEqual(expected.Select(e => e.Path), StringComparer.Ordinal))
                 Note("different", "listing order", Where(folder));
+        }
+
+        if (comments is not null)
+        {
+            // Each note's comments, compared as data with times to the microsecond (what the database keeps).
+            var held = new HashSet<Guid>();
+            await using (var command = new NpgsqlCommand("select distinct item_id from comment_threads", connection))
+            await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+                while (await reader.ReadAsync(cancellationToken)) held.Add(reader.GetGuid(0));
+            string Of(Guid id) => paths.GetValueOrDefault(id, NoteCommentStore.RelativeDirectory + "/" + id.ToString("D") + ".json");
+            foreach (var file in comments.Where(file => file.Threads.Count > 0))
+            {
+                if (HasNul(file)) { held.Remove(file.NoteId); Note("different", "comments (have a NUL character, which the database can't store)", Of(file.NoteId)); continue; }
+                if (!held.Remove(file.NoteId)) { Note("missing", "comments", Of(file.NoteId)); continue; }
+                if (!NoteCommentStore.Same(DatabaseCommentFiles.Load(connection, null, file.NoteId), file)) Note("different", "comments", Of(file.NoteId));
+            }
+            foreach (var id in held) Note("extra", "comments", Of(id));
         }
 
         return new(DateTimeOffset.UtcNow, snapshot.Notes.Count, snapshot.Folders.Count, listings, missing, extra, different, differences);
@@ -355,6 +398,12 @@ public static class LibraryMirror
     // the source exactly), so NULs are dropped from them instead, and such a note keeps its row and its history.
     private static bool HasNul(SnapshotNote note) => note.Source.Contains('\0');
 
+    private static bool HasNul(NoteCommentFile file) =>
+        file.Threads.Any(thread => Nul(thread.Anchor.Exact) || Nul(thread.Anchor.Prefix) || Nul(thread.Anchor.Suffix) ||
+            thread.Comments.Any(comment => Nul(comment.Body) || Nul(comment.Author.Name) || Nul(comment.LinkedNote?.Title) || Nul(comment.LinkedNote?.Path)));
+
+    private static bool Nul(string? value) => value?.Contains('\0') == true;
+
     internal static string Clean(string value) => value.Replace("\0", "", StringComparison.Ordinal);
 
     private static string Hash(string source) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(source))).ToLowerInvariant();
@@ -386,14 +435,16 @@ public sealed class LibraryMirrorService(SlateDatabase database, ILibraryStore l
     private readonly Lock gate = new();
     private MirrorStatus status = new(enabled && database.Configured ? "Waiting" : "Off", null, null, null, null,
         !database.Configured ? "The database is not configured." : enabled ? null : "Database:Mirror is false.");
-    private (string Library, long Catalog)? copied;
+    // Comments are copied too once the library's comment files can be read (step 8 of docs/STORAGE.md).
+    private readonly CommentFiles? comments = paths is null ? null : new CommentFiles(paths);
+    private (string Library, long Catalog, string? Comments)? copied;
     private DateTimeOffset finishedAt;
     private DateTimeOffset manualAt;
 
     public MirrorStatus Status { get { lock (gate) return status; } }
     public bool Enabled => enabled && database.Configured;
 
-    private (string Library, long Catalog) Current => (library.LibraryVersion, assets.CatalogVersion);
+    private (string Library, long Catalog, string? Comments) Current => (library.LibraryVersion, assets.CatalogVersion, comments?.Version());
 
     /// <summary>
     /// Copies the library and compares the copy now, waiting for any run already under way. With <paramref name="manual"/>,
@@ -414,14 +465,18 @@ public sealed class LibraryMirrorService(SlateDatabase database, ILibraryStore l
             LibrarySnapshot snapshot;
             IReadOnlyList<AssetMetadata> catalog;
             long catalogVersion;
+            string? commentsVersion;
+            IReadOnlyList<NoteCommentFile>? commentFiles;
             MirrorRun run;
             MirrorComparison comparison;
             try
             {
                 snapshot = library.Snapshot();
                 (catalog, catalogVersion) = assets.All();
-                run = await LibraryMirror.SyncAsync(source, snapshot, catalog, cancellationToken);
-                comparison = await LibraryMirror.CompareAsync(source, snapshot, catalog, folder => ListAll(folder), cancellationToken);
+                commentsVersion = comments?.Version();
+                commentFiles = comments?.All();
+                run = await LibraryMirror.SyncAsync(source, snapshot, catalog, cancellationToken, commentFiles);
+                comparison = await LibraryMirror.CompareAsync(source, snapshot, catalog, folder => ListAll(folder), cancellationToken, commentFiles);
                 if (paths is not null && library is LibraryStore files)
                 {
                     // Phase 3: read everything back through the database store as the API will, and compare with the files.
@@ -449,13 +504,13 @@ public sealed class LibraryMirrorService(SlateDatabase database, ILibraryStore l
                 throw;
             }
             finishedAt = DateTimeOffset.UtcNow;
-            if (Current != (snapshot.Version, catalogVersion))
+            if (Current != (snapshot.Version, catalogVersion, commentsVersion))
             {
                 // The library moved on while this ran, so the listings compared may be newer than the copy. Run again soon.
                 Set(new("Syncing", finishedAt, snapshot.Version, run, Status.Comparison, "The library changed during the check; checking again."));
                 return Status;
             }
-            copied = (snapshot.Version, catalogVersion);
+            copied = (snapshot.Version, catalogVersion, commentsVersion);
             if (!comparison.Matches)
                 logger.LogWarning("The database copy differs from the library: {Missing} missing, {Extra} extra, {Different} different. First: {First}",
                     comparison.Missing, comparison.Extra, comparison.Different, comparison.Examples.FirstOrDefault());

@@ -52,15 +52,26 @@ public sealed class CommentAnchorTests
     }
 }
 
-public sealed class CommentStoreTests
+/// <summary>
+/// What comments do, wherever they're kept: run against the comment files and against the database (step 8 of
+/// docs/STORAGE.md), so the two can't drift.
+/// </summary>
+public abstract class CommentStoreContract
 {
+    /// <summary>A comment store for the fixture's library, keeping comments this contract's way.</summary>
+    protected abstract NoteCommentStore Comments(TestLibrary fixture, LibraryPaths paths, ILibraryStore library);
+
+    /// <summary>True when this way can't run here (the database without SLATE_TEST_POSTGRES); its tests then pass vacuously.</summary>
+    protected virtual bool Unavailable => false;
+
     [Fact]
     public void ThreadsFollowTheNoteAndKeepMarkdownUntouched()
     {
+        if (Unavailable) return;
         using var fixture = new TestLibrary();
         var paths = new LibraryPaths(fixture.Root);
         var library = new LibraryStore(paths);
-        var comments = new NoteCommentStore(paths, library);
+        var comments = Comments(fixture, paths, library);
         var before = library.Read(fixture.NoteId).Markdown;
 
         var question = comments.Create(fixture.NoteId, new(new(CommentAnchor.Text, "From disk", "real note\n\n", "."), "What does *from disk* mean here?"));
@@ -84,10 +95,11 @@ public sealed class CommentStoreTests
     [Fact]
     public void AgentRepliesAnswerWithALinkedNoteAndOwnerControlsResolution()
     {
+        if (Unavailable) return;
         using var fixture = new TestLibrary();
         var paths = new LibraryPaths(fixture.Root);
         var library = new LibraryStore(paths);
-        var comments = new NoteCommentStore(paths, library);
+        var comments = Comments(fixture, paths, library);
         var thread = comments.Create(fixture.NoteId, new(new(CommentAnchor.Text, "real note"), "Explain this?"));
         var answer = library.CreateNote(new("Science", "Explainer.md", "Explainer", InitialMarkdown: "# Explainer\n\nA full answer.\n"));
 
@@ -120,10 +132,11 @@ public sealed class CommentStoreTests
     [Fact]
     public void ReportsDetachedThreadsAndRejectsInvalidInput()
     {
+        if (Unavailable) return;
         using var fixture = new TestLibrary();
         var paths = new LibraryPaths(fixture.Root);
         var library = new LibraryStore(paths);
-        var comments = new NoteCommentStore(paths, library);
+        var comments = Comments(fixture, paths, library);
         var thread = comments.Create(fixture.NoteId, new(new(CommentAnchor.Text, "From disk"), "Why?"));
         var note = library.Read(fixture.NoteId);
         library.Update(note.Id, new(note.Markdown.Replace("From disk.", "Rewritten entirely."), note.Revision));
