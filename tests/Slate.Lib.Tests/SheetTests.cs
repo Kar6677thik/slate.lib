@@ -123,8 +123,13 @@ public sealed class SheetTests
         Assert.Throws<ArgumentOutOfRangeException>(() => sheet.Set(Sheet.MaxRows, 0, "x"));
         Assert.Throws<ArgumentOutOfRangeException>(() => sheet.Set(0, Sheet.MaxColumns, "x"));
         Assert.Throws<InvalidDataException>(() => Sheet.Parse(string.Join(',', Enumerable.Repeat("x", Sheet.MaxColumns + 1))));
-        // A long chain of references, each cell waiting on the one below, evaluates without overflowing.
+        // A long chain of references, each cell waiting on the one below, evaluates without overflowing, even when the
+        // caller's thread has little stack (Windows gives a thread 1 MB; this one has a quarter of that).
         for (var r = 0; r < Sheet.MaxRows; r++) sheet.Set(r, 0, r == Sheet.MaxRows - 1 ? "1" : $"=A{r + 2}+1");
-        Assert.Equal(Sheet.MaxRows, sheet.Evaluate()[0][0].Number);
+        double? top = null;
+        var caller = new Thread(() => top = sheet.Evaluate()[0][0].Number, 256 * 1024);
+        caller.Start();
+        caller.Join();
+        Assert.Equal(Sheet.MaxRows, top);
     }
 }

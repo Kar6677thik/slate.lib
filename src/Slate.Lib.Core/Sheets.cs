@@ -191,7 +191,26 @@ public sealed class Sheet
     // ---- Evaluation ----
 
     /// <summary>Every cell's value, rows by columns, over the grid's extent.</summary>
+    /// <summary>
+    /// Computes every cell. A chain of references is followed recursively (up to 1,000 deep), which takes more stack
+    /// than a thread may have (1 MB on Windows), so the work runs on a thread of its own with room for it.
+    /// </summary>
     public SheetValue[][] Evaluate()
+    {
+        SheetValue[][]? result = null;
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo? failure = null;
+        var worker = new Thread(() =>
+        {
+            try { result = EvaluateHere(); }
+            catch (Exception exception) { failure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(exception); }
+        }, 64 * 1024 * 1024) { IsBackground = true, Name = "sheet-evaluate" };
+        worker.Start();
+        worker.Join();
+        failure?.Throw();
+        return result!;
+    }
+
+    private SheetValue[][] EvaluateHere()
     {
         var evaluator = new Evaluator(this);
         var result = new SheetValue[RowCount][];
