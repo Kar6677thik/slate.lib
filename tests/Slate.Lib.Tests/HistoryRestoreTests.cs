@@ -48,6 +48,24 @@ public sealed class HistoryRestoreTests
         Assert.Single(library.List("Empty", 0).Entries);
     }
     [Fact]
+    public async Task AnOlderVersionWithANulCharacterRestoresWithoutIt()
+    {
+        // Slate refuses to save NUL now, but an outside edit may have put one in an older version. Every restore drops it.
+        using var f = new TestLibrary();
+        f.Write("Science/Databases/Note.md", $"---\nid: {f.NoteId}\n---\n# Note\n\nbefore\0after\n");
+        var git = Git(f); await git.InitializeAsync(); var library = new LibraryStore(new(f.Root), null, git);
+        var original = library.Read(f.NoteId); var commit = (await git.HistoryAsync(f.NoteId, original.Path))[0].Commit;
+        var fixedUp = library.Update(original.Id, new(original.Markdown.Replace("\0", " "), original.Revision)); await git.FlushAsync(library);
+
+        var restored = await git.RestoreAsync(library, original.Id, new(commit, "current", fixedUp.Revision));
+        Assert.Contains("beforeafter", restored.Markdown);
+        var copy = await git.RestoreAsync(library, original.Id, new(commit, "new", Folder: "Empty", Name: "Copy"));
+        Assert.DoesNotContain('\0', copy.Markdown);
+        library.Delete(new(original.Path, false)); await git.FlushAsync(library);
+        var recovered = await git.RestoreAsync(library, original.Id, new(commit, "recover", Folder: "Empty", Name: "Recovered"));
+        Assert.Equal(original.Id, recovered.Id); Assert.DoesNotContain('\0', recovered.Markdown);
+    }
+    [Fact]
     public async Task RestorationIntoAnotherFolderRebasesRelativeAttachmentPaths()
     {
         using var f = new TestLibrary(); var asset = Guid.NewGuid();

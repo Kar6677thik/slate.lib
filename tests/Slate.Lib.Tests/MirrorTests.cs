@@ -231,6 +231,28 @@ public sealed class MirrorTests
     }
 
     [Fact]
+    public async Task ADatabaseHoldingAnotherLibraryIsLeftAlone()
+    {
+        if (TestDatabase.Server is null) return;
+        await using var db = await TestDatabase.CreateAsync();
+        await DatabaseMigrator.MigrateAsync(db.Source);
+        using var first = new TestLibrary();
+        using var second = new TestLibrary();
+        var one = new LibraryStore(new LibraryPaths(first.Root));
+        var other = new LibraryStore(new LibraryPaths(second.Root));
+        Assert.NotEqual(one.LibraryId, other.LibraryId);
+        await LibraryMirror.SyncAsync(db.Source, one.Snapshot(), []);
+        var notes = await db.ScalarAsync<long>("select count(*) from items");
+
+        // Copying a second library into the same database is refused before anything changes.
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => LibraryMirror.SyncAsync(db.Source, other.Snapshot(), []));
+        Assert.Contains("different library", refused.Message);
+        Assert.Equal(notes, await db.ScalarAsync<long>("select count(*) from items"));
+        Assert.Equal(1L, await db.ScalarAsync<long>("select count(*) from library"));
+        Assert.True((await Compare(db, one)).Matches);
+    }
+
+    [Fact]
     public async Task TheServiceCopiesAgainWhenOnlyAttachmentsChange()
     {
         if (TestDatabase.Server is null) return;
@@ -257,6 +279,15 @@ public sealed class MirrorTests
             // A run asked for by hand with nothing changed returns the last result rather than starting over.
             var before = mirror.Status.SyncedAt;
             Assert.Equal(before, (await mirror.RunAsync(CancellationToken.None, manual: true)).SyncedAt);
+            // And only one manual run starts every 30 seconds, even once something changed (the background worker copies
+            // that within seconds anyway).
+            await mirror.StopAsync(CancellationToken.None);
+            await assets.UploadAsync(Guid.NewGuid(), "dot2.png", "image/png", new MemoryStream(png), png.Length, null, CancellationToken.None);
+            var started = await mirror.RunAsync(CancellationToken.None, manual: true);
+            Assert.NotEqual(before, started.SyncedAt);
+            Assert.Equal(2, started.LastRun!.Assets);
+            await assets.UploadAsync(Guid.NewGuid(), "dot3.png", "image/png", new MemoryStream(png), png.Length, null, CancellationToken.None);
+            Assert.Equal(started.SyncedAt, (await mirror.RunAsync(CancellationToken.None, manual: true)).SyncedAt);
         }
         finally { await mirror.StopAsync(CancellationToken.None); }
     }

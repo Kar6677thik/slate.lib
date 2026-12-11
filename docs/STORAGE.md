@@ -34,9 +34,11 @@ When the API starts, it connects in the background and applies any pending migra
 
 While the Markdown library is still the source of truth, the API keeps a copy of it in the database and checks the copy after every change. Nothing reads from the copy yet; it's how phase 3 gets proven safe.
 
-- **When it runs.** Once the database is `Ready`, and again whenever the library changes. It checks for changes every two seconds. `POST /v1/database/mirror` runs it at once.
+- **When it runs.** Once the database is `Ready`, and again whenever the library changes. It checks for changes every two seconds. `POST /v1/database/mirror` runs it at once; at most one such run starts every 30 seconds, and an unchanged library checked in that time just gets the last result.
 - **What it copies.** Every note, folder and attachment record, and which notes use which attachments. A note's `body` is its exact Markdown source, front matter included, so the cutover can serve it byte for byte. `front_matter` holds a parsed copy of the tags, aliases, type, status and dates, for queries. Each change to a note adds a row to `item_versions`.
 - **What it checks.** After each copy it reads everything back and compares it with the library: each note's path, title and source (by SHA-256), every folder, every note-to-attachment link, and every folder's listing as the database would serve it. `mirror.state` is `InSync` when all of that matches, and `Different` (with counts and up to 20 examples in `mirror.comparison`) when it doesn't. The next run rewrites the copy from the library, so a difference that stays `Different` across runs points at a real mismatch to fix before cutover.
+- **One library per database.** If the database already holds a different library (another `library` row), the copy stops before changing anything and `mirror.state` is `Failed` with the reason. Point Slate at an empty database or at that library's own.
+- **Notes with a NUL character.** Postgres text can't hold NUL, so a note with one (only an outside edit can make one; Slate refuses to save it) is left out of the copy and reported. Restoring an older version that has one drops the NUL.
 - **Turning it off.** Set `Database__Mirror=false`. The copy stays in the database, unused.
 - **Not yet copied.** Comments, share links, notifications and devices still live in their files. They move at cutover.
 

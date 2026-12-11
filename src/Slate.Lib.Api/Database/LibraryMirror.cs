@@ -44,6 +44,14 @@ public static class LibraryMirror
         await using var connection = await source.OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await Execute(connection, transaction, "select pg_advisory_xact_lock(@key)", cancellationToken, ("key", LockKey));
+        // The database belongs to one library. If it already holds another, stop before changing anything: copying this
+        // library over it would delete that library's notes and history.
+        await using (var command = new NpgsqlCommand("select id from library where id <> @id limit 1", connection, transaction))
+        {
+            command.Parameters.AddWithValue("id", snapshot.LibraryId);
+            if (await command.ExecuteScalarAsync(cancellationToken) is Guid other)
+                throw new InvalidOperationException($"The database holds a different library ({other:D}), not this one ({snapshot.LibraryId:D}). Point Slate at an empty database or at this library's own; nothing was copied.");
+        }
         await Execute(connection, transaction, "insert into library (id, schema_version) values (@id, 1) on conflict (id) do nothing", cancellationToken, ("id", snapshot.LibraryId));
 
         var stored = new Dictionary<Guid, (string Path, string Title, string Hash)>();
@@ -287,8 +295,9 @@ public static class LibraryMirror
 public sealed class LibraryMirrorService(SlateDatabase database, LibraryStore library, AssetStore assets, bool enabled, ILogger<LibraryMirrorService> logger) : BackgroundService
 {
     private static readonly TimeSpan Poll = TimeSpan.FromSeconds(2);
-    // A run asked for by hand, with nothing changed since the last one finished, returns that result instead of copying
-    // and checking the whole library again.
+    // A run asked for by hand returns the current result instead of copying and checking the whole library again when
+    // another manual run started in the last 30 seconds (whatever its outcome), or when nothing changed since a run that
+    // finished in that time. The background worker picks up real changes within seconds anyway.
     private static readonly TimeSpan ManualCooldown = TimeSpan.FromSeconds(30);
     private readonly SemaphoreSlim running = new(1, 1);
     private readonly Lock gate = new();
@@ -296,6 +305,7 @@ public sealed class LibraryMirrorService(SlateDatabase database, LibraryStore li
         !database.Configured ? "The database is not configured." : enabled ? null : "Database:Mirror is false.");
     private (string Library, long Catalog)? copied;
     private DateTimeOffset finishedAt;
+    private DateTimeOffset manualAt;
 
     public MirrorStatus Status { get { lock (gate) return status; } }
     public bool Enabled => enabled && database.Configured;
@@ -304,7 +314,7 @@ public sealed class LibraryMirrorService(SlateDatabase database, LibraryStore li
 
     /// <summary>
     /// Copies the library and compares the copy now, waiting for any run already under way. With <paramref name="manual"/>,
-    /// an unchanged library checked in the last 30 seconds just returns that result.
+    /// at most one run starts every 30 seconds, and an unchanged library checked in that time just returns that result.
     /// </summary>
     public async Task<MirrorStatus> RunAsync(CancellationToken cancellationToken, bool manual = false)
     {
@@ -312,7 +322,9 @@ public sealed class LibraryMirrorService(SlateDatabase database, LibraryStore li
         await running.WaitAsync(cancellationToken);
         try
         {
-            if (manual && copied == Current && DateTimeOffset.UtcNow - finishedAt < ManualCooldown) return Status;
+            var now = DateTimeOffset.UtcNow;
+            if (manual && (now - manualAt < ManualCooldown || copied == Current && now - finishedAt < ManualCooldown)) return Status;
+            if (manual) manualAt = now;
             var snapshot = library.Snapshot();
             var (catalog, catalogVersion) = assets.All();
             copied = null; // Until this run finishes and checks out, the copy counts as stale.
