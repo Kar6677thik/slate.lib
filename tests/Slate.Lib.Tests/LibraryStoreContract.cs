@@ -790,10 +790,15 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
         var root = Path.Combine(fixture.DerivedRoot, "assets");
         var assets = new AssetStore(Microsoft.Extensions.Options.Options.Create(new AssetOptions { RootPath = root }));
         var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==");
-        var asset = await assets.UploadAsync(Guid.NewGuid(), "dot.png", "image/png", new MemoryStream(png), png.Length, null, CancellationToken.None);
         // Old enough to clean up (a new upload is kept a day, for notes still being saved).
-        var metadata = Path.Combine(root, "metadata", asset.Id + ".json");
-        File.WriteAllText(metadata, System.Text.Json.JsonSerializer.Serialize(asset with { CreatedAt = DateTimeOffset.UtcNow.AddDays(-2) }, new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)));
+        async Task<AssetMetadata> UploadOld()
+        {
+            var uploaded = await assets.UploadAsync(Guid.NewGuid(), "dot.png", "image/png", new MemoryStream(png), png.Length, null, CancellationToken.None);
+            File.WriteAllText(Path.Combine(root, "metadata", uploaded.Id + ".json"), System.Text.Json.JsonSerializer.Serialize(uploaded with { CreatedAt = DateTimeOffset.UtcNow.AddDays(-2) },
+                new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)));
+            return uploaded;
+        }
+        var asset = await UploadOld();
         var (store, files, db) = OpenBoth(fixture, assets);
         var user = store.Capture(new(Guid.NewGuid(), "With a picture", AssetIds: [asset.Id]));
         Assert.Throws<LibraryConflictException>(() => store.PreviewAssetCleanup(asset.Id));
@@ -808,16 +813,22 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
         // The library changed after the preview: preview again.
         store.CreateNote(new("Empty", "Another"));
         Assert.Throws<LibraryPreconditionException>(() => store.CleanupAsset(asset.Id, new(preview.Sha256, preview.LibraryVersion)));
-        // A cleanup that stopped after the row went and before the file did: the attachment is still listed, and
-        // cleaning it up again finishes the job.
-        await db.ExecuteAsync($"delete from assets where id = '{asset.Id}'");
-        Assert.Contains(store.ListAssets(0, true).Results, listed => listed.Metadata.Id == asset.Id);
         preview = store.PreviewAssetCleanup(asset.Id);
+        Assert.Equal(1L, await db.ScalarAsync<long>($"select count(*) from assets where id = '{asset.Id}'"));
         Assert.Equal(png.Length, store.CleanupAsset(asset.Id, new(preview.Sha256, preview.LibraryVersion)).ReclaimedBytes);
         Assert.True(assets.IsRemoved(asset.Id));
         Assert.Equal(0L, await db.ScalarAsync<long>($"select count(*) from assets where id = '{asset.Id}'"));
         // A retry finds it gone and says so.
         Assert.Equal(0, store.CleanupAsset(asset.Id, new(preview.Sha256, preview.LibraryVersion)).ReclaimedBytes);
+
+        // A cleanup that stopped after the row went and before the file did: the attachment is still listed, and
+        // cleaning it up again finishes the job.
+        var interrupted = await UploadOld();
+        Assert.Equal(0L, await db.ScalarAsync<long>($"select count(*) from assets where id = '{interrupted.Id}'"));
+        Assert.Contains(store.ListAssets(0, true).Results, listed => listed.Metadata.Id == interrupted.Id);
+        preview = store.PreviewAssetCleanup(interrupted.Id);
+        Assert.Equal(png.Length, store.CleanupAsset(interrupted.Id, new(preview.Sha256, preview.LibraryVersion)).ReclaimedBytes);
+        Assert.True(assets.IsRemoved(interrupted.Id));
     }
 
     private static List<LibraryEntry> ListAll(LibraryStore files, string folder)
