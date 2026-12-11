@@ -47,7 +47,10 @@ public sealed class NoteShareStore(string file, Func<DateTimeOffset>? now = null
     private readonly Lock gate = new();
     // Links a sweep decided to close but couldn't write down (the share file wasn't writable). They read as closed from then
     // on, and the next write that succeeds records them, so a folder that comes back at the old path never reopens them.
+    // They are also appended to a side file before the share file is rewritten, so a restart in between still reads them
+    // as closed; the side file goes once a write succeeds.
     private readonly HashSet<Guid> closing = [];
+    private string ClosingFile => file + ".closing";
 
     // Folder links were added without a schema bump. A folder link is written without a noteId at all (never "noteId": null,
     // which the older build's non-nullable Guid would refuse, and with it the whole file), so an older build reads it as a
@@ -157,6 +160,8 @@ public sealed class NoteShareStore(string file, Func<DateTimeOffset>? now = null
             var ids = document.Shares.Where(s => s.Folder is not null && Works(s, at) && gonePaths.Contains(s.Folder)).Select(s => s.Id).ToArray();
             if (ids.Length == 0) return 0;
             closing.UnionWith(ids);
+            try { File.AppendAllLines(ClosingFile, ids.Select(id => id.ToString("D"))); }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { } // Still closed while this process runs.
             var updated = Load(); // Now with these closed.
             Write(updated with { Shares = [.. Pruned(updated.Shares, at)] });
             return ids.Length;
@@ -212,6 +217,9 @@ public sealed class NoteShareStore(string file, Func<DateTimeOffset>? now = null
         if (!File.Exists(file)) return new(1, []);
         var document = JsonSerializer.Deserialize<Document>(File.ReadAllText(file), Json);
         if (document is not { SchemaVersion: 1, Shares: not null }) throw new InvalidDataException("The share link file has an unsupported schema.");
+        if (File.Exists(ClosingFile))
+            foreach (var line in File.ReadAllLines(ClosingFile))
+                if (Guid.TryParse(line, out var id)) closing.Add(id);
         if (closing.Count == 0) return document;
         var at = now();
         return document with { Shares = [.. document.Shares.Select(s => closing.Contains(s.Id) && s.RevokedAt is null ? s with { RevokedAt = at } : s)] };
@@ -225,5 +233,6 @@ public sealed class NoteShareStore(string file, Func<DateTimeOffset>? now = null
         File.WriteAllText(temporary, JsonSerializer.Serialize(document, Json));
         File.Move(temporary, file, overwrite: true);
         closing.Clear();
+        File.Delete(ClosingFile);
     }
 }

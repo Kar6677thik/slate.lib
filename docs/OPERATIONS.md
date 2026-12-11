@@ -169,7 +169,7 @@ When the Windows certificate approaches expiry, obtain a replacement for the sam
 
 ## Share links
 
-A share link gives anyone who has it a read-only view of one note, or of one folder. Links are made from a note's **Share note** button or a folder's **Share folder…** menu item. The sidebar's **Shared** page lists every working link and stops any of them. Links live in `<state>/shares.json`. Slate stores only a SHA-256 of each token, so a lost link can't be shown again; stop it and make a new one.
+A share link gives anyone who has it a read-only view of one note, or of one folder. Links are made from a note's **Share note** button or a folder's **Share folder…** menu item. The sidebar's **Shared** page lists every working link and stops any of them. Links live in `<state>/shares.json`. A `shares.json.closing` file beside it lists folder links that had to close while the share file couldn't be written; Slate folds it in and deletes it on the next successful write. Don't delete it by hand. Slate stores only a SHA-256 of each token, so a lost link can't be shown again; stop it and make a new one.
 
 - **Folder links are read live.** A note added to the folder later appears; a note moved out stops opening at once. Subfolders are included only if **Include subfolders** was ticked when the link was made.
 - **What a reader can see.** Links between notes the same link opens can be followed; links to anything else read as plain text. Nothing above the shared folder is shown: notes in subfolders show only their path below it.

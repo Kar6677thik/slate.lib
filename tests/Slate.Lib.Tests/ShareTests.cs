@@ -34,10 +34,15 @@ public sealed class NoteShareStoreTests
         Assert.Null(store.Open(token, count: false));
         Assert.Empty(store.ListFolder("Science"));
 
-        // Once writes work again, the folder coming back at the same path doesn't reopen the link, and the closure is written down.
+        // A restart before anything is written (the folder back at its old path by then) still finds the link closed.
+        var restarted = new NoteShareStore(file);
+        Assert.Equal(0, restarted.CloseFolders(null, _ => true));
+        Assert.Null(restarted.Open(token, count: false));
+
+        // Once writes work again, the closure is written into the share file itself.
         Directory.Delete(file + ".tmp");
-        Assert.Null(store.Open(token, count: false));
-        store.Create(fixture.NoteId, new(null, null));
+        restarted.Create(fixture.NoteId, new(null, null));
+        Assert.False(File.Exists(file + ".closing"));
         Assert.Null(new NoteShareStore(file).Open(token, count: false));
     }
 
