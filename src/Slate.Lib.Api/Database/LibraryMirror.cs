@@ -65,7 +65,7 @@ public static class LibraryMirror
         var ids = snapshot.Notes.Where(n => !HasNul(n)).Select(n => n.Id).ToArray();
         var deleted = await Execute(connection, transaction, "delete from items where kind = 'note' and not (id = any(@ids))", cancellationToken, ("ids", ids));
 
-        var changed = snapshot.Notes.Where(n => !HasNul(n) && (!stored.TryGetValue(n.Id, out var s) || s.Path != n.Path || s.Title != n.Title || s.Hash != Hash(n.Source))).ToArray();
+        var changed = snapshot.Notes.Where(n => !HasNul(n) && (!stored.TryGetValue(n.Id, out var s) || s.Path != n.Path || s.Title != Clean(n.Title) || s.Hash != Hash(n.Source))).ToArray();
         // A note moving to a path another note is leaving (a swap, or a case-only rename) would trip the unique path index
         // mid-transaction, so movers step aside first.
         var moving = changed.Where(n => stored.TryGetValue(n.Id, out var s) && s.Path != n.Path).Select(n => n.Id).ToArray();
@@ -87,7 +87,7 @@ public static class LibraryMirror
             {
                 command.Parameters.AddWithValue("id", note.Id);
                 command.Parameters.AddWithValue("path", note.Path);
-                command.Parameters.AddWithValue("title", note.Title);
+                command.Parameters.AddWithValue("title", Clean(note.Title));
                 command.Parameters.AddWithValue("body", note.Source);
                 command.Parameters.AddWithValue("front_matter", frontMatter);
                 command.Parameters.AddWithValue("created", created);
@@ -98,7 +98,7 @@ public static class LibraryMirror
             await Execute(connection, transaction, """
                 insert into item_versions (item_id, revision, path, title, body, front_matter, saved_by)
                 values (@id, @revision, @path, @title, @body, @front_matter::jsonb, 'mirror')
-                """, cancellationToken, ("id", note.Id), ("revision", revision), ("path", note.Path), ("title", note.Title), ("body", note.Source), ("front_matter", frontMatter));
+                """, cancellationToken, ("id", note.Id), ("revision", revision), ("path", note.Path), ("title", Clean(note.Title)), ("body", note.Source), ("front_matter", frontMatter));
         }
 
         var folders = snapshot.Folders.ToArray();
@@ -159,7 +159,7 @@ public static class LibraryMirror
             if (HasNul(note)) { stored.Remove(note.Id); Note("different", "body (has a NUL character, which the database can't store)", note.Path); continue; }
             if (!stored.Remove(note.Id, out var copy)) { Note("missing", "note", note.Path); continue; }
             if (copy.Path != note.Path) Note("different", "path", note.Path);
-            if (copy.Title != note.Title) Note("different", "title", note.Path);
+            if (copy.Title != Clean(note.Title)) Note("different", "title", note.Path);
             if (copy.Body != Hash(note.Source)) Note("different", "body", note.Path);
         }
         foreach (var (_, copy) in stored) Note("extra", "note", copy.Path);
@@ -204,7 +204,7 @@ public static class LibraryMirror
             foreach (var entry in expected)
             {
                 if (!actual.Remove(entry.Path, out var copy)) Note("missing", "listing entry", entry.Path);
-                else if (copy.IsDirectory != entry.IsDirectory || copy.Id != entry.Id || copy.Title != entry.Title || copy.Name != entry.Name)
+                else if (copy.IsDirectory != entry.IsDirectory || copy.Id != entry.Id || copy.Title != (entry.Title is null ? null : Clean(entry.Title)) || copy.Name != entry.Name)
                     Note("different", "listing entry", entry.Path);
             }
             foreach (var path in actual.Keys) Note("extra", "listing entry", path);
@@ -258,9 +258,6 @@ public static class LibraryMirror
         NoteDocument parsed;
         try { parsed = NoteDocument.Parse(note.Source, note.Path); }
         catch (Exception exception) when (exception is InvalidDataException or ArgumentException or FormatException) { return ("{}", now, now); }
-        // YAML escapes can decode to a NUL (tags: ["\0"]) even when the source has none, and Postgres JSON can't hold one.
-        // This is only a copy for queries (the body keeps the source exactly), so NULs are dropped from it.
-        static string Clean(string value) => value.Replace("\0", "", StringComparison.Ordinal);
         var fields = new Dictionary<string, object>();
         if (parsed.Tags.Count > 0) fields["tags"] = parsed.Tags.Select(Clean).ToArray();
         if (parsed.Aliases.Count > 0) fields["aliases"] = parsed.Aliases.Select(Clean).ToArray();
@@ -272,7 +269,13 @@ public static class LibraryMirror
         return (JsonSerializer.Serialize(fields), createdAt, (parsed.Modified ?? parsed.Created ?? now).ToUniversalTime());
     }
 
-    private static bool HasNul(SnapshotNote note) => note.Source.Contains('\0') || note.Path.Contains('\0') || note.Title.Contains('\0');
+    // Only a NUL in the source itself keeps a note out of the copy (and Slate refuses to save one). Parsed values are
+    // different: a YAML escape can decode to a NUL (title: "\0", tags: ["\0"]) when the source has none, and Postgres
+    // text and JSON can't hold one. The title and front_matter columns are copies for listing and queries (the body keeps
+    // the source exactly), so NULs are dropped from them instead, and such a note keeps its row and its history.
+    private static bool HasNul(SnapshotNote note) => note.Source.Contains('\0');
+
+    private static string Clean(string value) => value.Replace("\0", "", StringComparison.Ordinal);
 
     private static string Hash(string source) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(source))).ToLowerInvariant();
 
@@ -325,14 +328,18 @@ public sealed class LibraryMirrorService(SlateDatabase database, LibraryStore li
             var now = DateTimeOffset.UtcNow;
             if (manual && (now - manualAt < ManualCooldown || copied == Current && now - finishedAt < ManualCooldown)) return Status;
             if (manual) manualAt = now;
-            var snapshot = library.Snapshot();
-            var (catalog, catalogVersion) = assets.All();
-            copied = null; // Until this run finishes and checks out, the copy counts as stale.
+            // Until this run finishes and checks out, the copy counts as stale, even if reading the library fails.
+            copied = null;
             Set(Status with { State = "Syncing", Detail = null });
+            LibrarySnapshot snapshot;
+            IReadOnlyList<AssetMetadata> catalog;
+            long catalogVersion;
             MirrorRun run;
             MirrorComparison comparison;
             try
             {
+                snapshot = library.Snapshot();
+                (catalog, catalogVersion) = assets.All();
                 run = await LibraryMirror.SyncAsync(source, snapshot, catalog, cancellationToken);
                 comparison = await LibraryMirror.CompareAsync(source, snapshot, catalog, folder => ListAll(folder), cancellationToken);
             }

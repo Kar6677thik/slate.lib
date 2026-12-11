@@ -222,6 +222,15 @@ public sealed class MirrorTests
         library.Refresh();
         await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), [picture]);
         Assert.True(await db.ScalarAsync<bool>($"select front_matter -> 'tags' ? 'ab' from items where id = '{escaped}'"));
+        // The same goes for a title, even one saved through Slate: the note keeps its row and its history, and the copy's
+        // title (like its listing entry) just drops the NUL.
+        var saved = library.Read(escaped);
+        library.Update(escaped, new(saved.Markdown.Replace("tags:", "title: \"E\\0x\"\ntags:"), saved.Revision));
+        Assert.Contains('\0', library.Read(escaped).Title);
+        await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), [picture]);
+        Assert.Equal("Ex", await db.ScalarAsync<string>($"select title from items where id = '{escaped}'"));
+        Assert.Equal(2L, await db.ScalarAsync<long>($"select count(*) from item_versions where item_id = '{escaped}'"));
+        Assert.Equal((1, 0, 1), ((check = await Compare(db, library, [picture])).Missing, check.Extra, check.Different));
 
         // Slate itself refuses to save one, but still renames a note that already has one, without failing halfway.
         var note = library.Read(fixture.NoteId);
