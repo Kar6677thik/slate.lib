@@ -538,8 +538,13 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
         Assert.Equal(fixture.NoteId, files.ReadPath("Science/Databases/Note.md").Id);
         store.Delete(new("Empty/Note.md", false));
         Assert.Equal(2, store.ExportFailures);
-        store.Delete(new("Science/Databases", true));
+        // Recovering it while the files still hold it doesn't write a second copy elsewhere.
+        var back = store.Recover(new("Empty", "Back", Id: fixture.NoteId));
         Assert.Equal(3, store.ExportFailures);
+        Assert.Equal("Empty/Back.md", store.Read(back.Id).Path);
+        Assert.False(File.Exists(Path.Combine(fixture.Root, "Empty", "Back.md")));
+        store.Delete(new("Science/Databases", true));
+        Assert.Equal(4, store.ExportFailures);
         Assert.False(store.ContainsNote(other.Id));
         Assert.Equal("Science/Databases/Note.md", files.Read(fixture.NoteId).Path);
     }

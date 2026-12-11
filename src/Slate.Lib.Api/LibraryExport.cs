@@ -54,6 +54,10 @@ public sealed partial class LibraryStore
                         case FileChange.WriteNote(var id, var relative, var source):
                             var full = paths.Resolve(relative);
                             if (File.Exists(full)) ExpectNote(relative, id);
+                            // Nor a second copy: if the files still hold this note elsewhere (a delete or move that didn't
+                            // reach them), writing it here would leave two files with one id, and no reread would succeed.
+                            if (notes.TryGetValue(id, out var held) && !string.Equals(held, relative, PathComparison) && File.Exists(paths.Resolve(held)))
+                                throw new InvalidDataException($"The files still hold this note at {held}; it wasn't written again at {relative}.");
                             Directory.CreateDirectory(Path.GetDirectoryName(full)!);
                             AtomicReplace(full, source);
                             written.Add(relative);
