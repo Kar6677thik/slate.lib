@@ -222,11 +222,11 @@ public sealed class MirrorTests
         library.Refresh();
         await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), [picture]);
         Assert.True(await db.ScalarAsync<bool>($"select front_matter -> 'tags' ? 'ab' from items where id = '{escaped}'"));
-        // The same goes for a title, even one saved through Slate: the note keeps its row and its history, and the copy's
-        // title (like its listing entry) just drops the NUL.
+        // The same goes for a title, even one saved through Slate: the note keeps its row and its history, and its title
+        // (in the library, its listing entry and the copy) just drops the NUL.
         var saved = library.Read(escaped);
         library.Update(escaped, new(saved.Markdown.Replace("tags:", "title: \"E\\0x\"\ntags:"), saved.Revision));
-        Assert.Contains('\0', library.Read(escaped).Title);
+        Assert.Equal("Ex", library.Read(escaped).Title); // parsing drops it, so nothing built from the title carries it
         await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), [picture]);
         Assert.Equal("Ex", await db.ScalarAsync<string>($"select title from items where id = '{escaped}'"));
         Assert.Equal(2L, await db.ScalarAsync<long>($"select count(*) from item_versions where item_id = '{escaped}'"));
@@ -270,7 +270,7 @@ public sealed class MirrorTests
         var before = library.LibraryVersion;
         Assert.ThrowsAny<Exception>(library.Refresh);
         Assert.NotEqual(before, library.LibraryVersion); // so the mirror runs, and reports the failure
-        Assert.Contains("incomplete", Assert.Throws<InvalidOperationException>(() => library.Snapshot()).Message);
+        Assert.Contains("incomplete", Assert.Throws<MirrorRefusedException>(() => library.Snapshot()).Message);
         File.Delete(Path.Combine(fixture.Root, "Clash.md"));
         library.Refresh();
         Assert.Contains(library.Snapshot().Notes, n => n.Id == fixture.NoteId);
@@ -291,7 +291,7 @@ public sealed class MirrorTests
         var notes = await db.ScalarAsync<long>("select count(*) from items");
 
         // Copying a second library into the same database is refused before anything changes.
-        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => LibraryMirror.SyncAsync(db.Source, other.Snapshot(), []));
+        var refused = await Assert.ThrowsAsync<MirrorRefusedException>(() => LibraryMirror.SyncAsync(db.Source, other.Snapshot(), []));
         Assert.Contains("different library", refused.Message);
         Assert.Equal(notes, await db.ScalarAsync<long>("select count(*) from items"));
         Assert.Equal(1L, await db.ScalarAsync<long>("select count(*) from library"));
@@ -304,7 +304,7 @@ public sealed class MirrorTests
         await (startup.ExecuteTask ?? Task.CompletedTask);
         var assets = new AssetStore(Options.Create(new AssetOptions { RootPath = Path.Combine(second.DerivedRoot, "assets") }));
         var mirror = new LibraryMirrorService(database, other, assets, enabled: true, NullLogger<LibraryMirrorService>.Instance);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => mirror.RunAsync(CancellationToken.None, manual: true));
+        await Assert.ThrowsAsync<MirrorRefusedException>(() => mirror.RunAsync(CancellationToken.None, manual: true));
         Assert.Equal("Failed", mirror.Status.State);
         Assert.Contains("different library", mirror.Status.Detail);
         Assert.Equal("Failed", (await mirror.RunAsync(CancellationToken.None, manual: true)).State);

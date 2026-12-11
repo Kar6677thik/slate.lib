@@ -50,7 +50,7 @@ public static class LibraryMirror
         {
             command.Parameters.AddWithValue("id", snapshot.LibraryId);
             if (await command.ExecuteScalarAsync(cancellationToken) is Guid other)
-                throw new InvalidOperationException($"The database holds a different library ({other:D}), not this one ({snapshot.LibraryId:D}). Point Slate at an empty database or at this library's own; nothing was copied.");
+                throw new MirrorRefusedException($"The database holds a different library ({other:D}), not this one ({snapshot.LibraryId:D}). Point Slate at an empty database or at this library's own; nothing was copied.");
         }
         await Execute(connection, transaction, "insert into library (id, schema_version) values (@id, 1) on conflict (id) do nothing", cancellationToken, ("id", snapshot.LibraryId));
 
@@ -198,7 +198,7 @@ public static class LibraryMirror
             listings++;
             IReadOnlyList<LibraryEntry> expected;
             try { expected = list(folder); }
-            catch (Exception exception) when (exception is IOException or InvalidDataException or ArgumentException) { Note("different", "listing (" + exception.Message + ")", Where(folder)); continue; }
+            catch (Exception exception) when (exception is IOException or InvalidDataException or ArgumentException) { Note("different", "listing (the library couldn't list this folder: " + exception.GetType().Name + ")", Where(folder)); continue; }
             var ordered = await ListFolderAsync(connection, folder, cancellationToken);
             var actual = ordered.ToDictionary(e => e.Path, StringComparer.Ordinal);
             foreach (var entry in expected)
@@ -350,7 +350,10 @@ public sealed class LibraryMirrorService(SlateDatabase database, LibraryStore li
             }
             catch (Exception exception)
             {
-                Set(Status with { State = "Failed", Detail = exception.Message });
+                // Any device can read this status, so only reasons written to be shown go out as they are; the rest (which
+                // can name server paths) stay in the log.
+                if (exception is not MirrorRefusedException) logger.LogWarning(exception, "A run of the database copy failed.");
+                Set(Status with { State = "Failed", Detail = exception is MirrorRefusedException ? exception.Message : "The last run failed. The server log has the details; it will try again." });
                 throw;
             }
             finishedAt = DateTimeOffset.UtcNow;

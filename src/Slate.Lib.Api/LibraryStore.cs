@@ -6,6 +6,12 @@ using Slate.Lib.Core;
 namespace Slate.Lib.Api;
 
 /// <summary>The library at one moment: see <see cref="LibraryStore.Snapshot"/>.</summary>
+/// <summary>
+/// A reason the database copy won't run, written to be shown as is. Other failures can carry server details (file paths,
+/// connection errors), so the mirror logs those and shows a general message instead.
+/// </summary>
+public sealed class MirrorRefusedException(string message) : InvalidOperationException(message);
+
 public sealed record LibrarySnapshot(Guid LibraryId, string Version, IReadOnlyList<SnapshotNote> Notes, IReadOnlyList<string> Folders);
 
 /// <summary>One note in a <see cref="LibrarySnapshot"/>: its id, path, title and exact Markdown source.</summary>
@@ -224,7 +230,7 @@ public sealed partial class LibraryStore
     {
         lock (gate)
         {
-            if (!indexComplete) throw new InvalidOperationException("The library's last reread failed partway, so its list of notes is incomplete. Nothing is copied until a reread succeeds.");
+            if (!indexComplete) throw new MirrorRefusedException("The library's last reread failed partway, so its list of notes is incomplete. Nothing is copied until a reread succeeds.");
             var all = notes.Select(pair => { var note = Load(pair.Value); return new SnapshotNote(pair.Key, pair.Value, note.Title, note.Source); })
                 .OrderBy(note => note.Path, StringComparer.Ordinal).ToArray();
             return new(LibraryId, LibraryVersion, all, [.. DiscoverFolders(paths, "").Order(StringComparer.Ordinal)]);

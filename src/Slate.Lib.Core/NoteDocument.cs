@@ -82,7 +82,8 @@ public sealed record NoteDocument(
             if (metadata is null || !metadata.Children.TryGetValue(new YamlScalarNode(key), out var value)) return null;
             if (value is not YamlScalarNode scalar || string.IsNullOrWhiteSpace(scalar.Value))
                 throw new InvalidDataException($"Front matter '{key}' must be a nonempty scalar.");
-            return scalar.Value;
+            var cleaned = WithoutNul(scalar.Value);
+            return string.IsNullOrWhiteSpace(cleaned) ? null : cleaned;
         }
         DateTimeOffset? DateValue(string key) => metadata is not null && metadata.Children.TryGetValue(new YamlScalarNode(key), out var value) && value is YamlScalarNode scalar ? ParseDate(scalar.Value) : null;
 
@@ -100,7 +101,8 @@ public sealed record NoteDocument(
             {
                 if (node is not YamlScalarNode scalar || string.IsNullOrWhiteSpace(scalar.Value))
                     throw new InvalidDataException($"Front matter '{key}' must contain nonempty scalars.");
-                result.Add(scalar.Value.Trim());
+                var cleaned = WithoutNul(scalar.Value).Trim();
+                if (cleaned.Length > 0) result.Add(cleaned);
             }
             return result.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         }
@@ -134,6 +136,11 @@ public sealed record NoteDocument(
             Scalar("status"),
             Markdown.ToPlainText(body).Trim()) { Created = DateValue("created"), Modified = DateValue("updated") ?? DateValue("modified") };
     }
+
+    // A YAML escape ("\0") can decode to a NUL even when the source has none. A NUL means nothing in a title, tag or alias,
+    // and anything built from one (a link label Slate writes into another note, the database copy) would then carry it, so
+    // parsed values drop it. A value that was only NULs counts as absent.
+    private static string WithoutNul(string value) => value.Replace("\0", "", StringComparison.Ordinal);
 
     public static DateTimeOffset? ParseDate(string? value)
     {
