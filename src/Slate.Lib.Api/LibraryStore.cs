@@ -58,6 +58,7 @@ public sealed partial class LibraryStore
         LibraryId = identity.LibraryId;
         RecoverBulkOperations();
         foreach (var path in Discover(paths)) Load(path);
+        indexComplete = true;
         ReconcileSearch();
         ReconcileLinks();
     }
@@ -223,6 +224,7 @@ public sealed partial class LibraryStore
     {
         lock (gate)
         {
+            if (!indexComplete) throw new InvalidOperationException("The library's last reread failed partway, so its list of notes is incomplete. Nothing is copied until a reread succeeds.");
             var all = notes.Select(pair => { var note = Load(pair.Value); return new SnapshotNote(pair.Key, pair.Value, note.Title, note.Source); })
                 .OrderBy(note => note.Path, StringComparer.Ordinal).ToArray();
             return new(LibraryId, LibraryVersion, all, [.. DiscoverFolders(paths, "").Order(StringComparer.Ordinal)]);

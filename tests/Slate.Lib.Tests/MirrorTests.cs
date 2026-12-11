@@ -240,6 +240,41 @@ public sealed class MirrorTests
     }
 
     [Fact]
+    public async Task AHugeNoteIsCopiedLikeAnyOther()
+    {
+        if (TestDatabase.Server is null) return;
+        await using var db = await TestDatabase.CreateAsync();
+        await DatabaseMigrator.MigrateAsync(db.Source);
+        using var fixture = new TestLibrary();
+        // 200,000 distinct numbers: about 1.3 MB of source, under Slate's 2 MiB limit, but its full search vector would be
+        // over Postgres's 1 MB limit for one.
+        Guid huge = Guid.NewGuid();
+        fixture.Write("Huge.md", $"---\nid: {huge}\n---\n# Huge\n\n{string.Join(' ', Enumerable.Range(1, 200_000))}\n");
+        var library = new LibraryStore(new LibraryPaths(fixture.Root));
+
+        var run = await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []);
+        Assert.Equal(2, run.Inserted);
+        Assert.True((await Compare(db, library)).Matches);
+        // Still searchable by its title and the start of its body.
+        Assert.True(await db.ScalarAsync<bool>($"select search @@ to_tsquery('simple', 'huge') and search @@ to_tsquery('english', '12345') from items where id = '{huge}'"));
+    }
+
+    [Fact]
+    public void ALibraryThatFailedToRereadIsNotCopied()
+    {
+        using var fixture = new TestLibrary();
+        var library = new LibraryStore(new LibraryPaths(fixture.Root));
+        library.Snapshot();
+        // A reread that fails partway leaves an incomplete list of notes; copying it would delete the rest from the database.
+        fixture.Write("Clash.md", $"---\nid: {fixture.NoteId}\n---\n# Same ID as another note\n");
+        Assert.ThrowsAny<Exception>(library.Refresh);
+        Assert.Contains("incomplete", Assert.Throws<InvalidOperationException>(() => library.Snapshot()).Message);
+        File.Delete(Path.Combine(fixture.Root, "Clash.md"));
+        library.Refresh();
+        Assert.Contains(library.Snapshot().Notes, n => n.Id == fixture.NoteId);
+    }
+
+    [Fact]
     public async Task ADatabaseHoldingAnotherLibraryIsLeftAlone()
     {
         if (TestDatabase.Server is null) return;

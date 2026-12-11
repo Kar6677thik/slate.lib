@@ -436,13 +436,19 @@ public sealed partial class LibraryStore
         return new(relative, false, note.Id);
     }
 
+    // False while the index is being reread, and left false if a reread fails partway, until one succeeds. A snapshot
+    // taken then would be missing notes, and the database copy would delete them.
+    private bool indexComplete;
+
     private void RebuildIndex()
     {
+        indexComplete = false;
         notes.Clear();
         cache.Clear();
         assetNoteIndex.Clear();
         assetReferences.Clear();
         foreach (var relative in Discover(paths)) Load(relative);
+        indexComplete = true;
         FoldersMayHaveChanged();
     }
 }
