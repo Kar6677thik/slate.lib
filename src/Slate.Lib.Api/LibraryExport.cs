@@ -72,7 +72,17 @@ public sealed partial class LibraryStore
                             structural = true;
                             if (id is { } moving) ExpectNote(from, moving);
                             else ExpectFolder(from, holds ?? new Dictionary<Guid, string>(), placement: true);
-                            MovePhysical(paths.Resolve(from), paths.Resolve(to), id is null);
+                            if (SameNameOtherCase(from, to)) MoveThroughTemp(paths.Resolve(from), paths.Resolve(to), id is null);
+                            else MovePhysical(paths.Resolve(from), paths.Resolve(to), id is null);
+                            // The notes moved are where the move put them now, so a write that follows (a rewritten link, an
+                            // alias) isn't taken for a second copy. Where the volume ignores case, the old spelling of a
+                            // case-only rename still finds the same file. The index is rebuilt afterwards either way.
+                            if (id is { } moved) notes[moved] = to;
+                            else
+                                foreach (var (holding, inside) in holds ?? new Dictionary<Guid, string>())
+                                    // Only a note whose file was in the folder moved with it; one held elsewhere (an earlier
+                                    // failure) stays where the index has it.
+                                    if (notes.TryGetValue(holding, out var was) && string.Equals(was, from + inside, PathComparison)) notes[holding] = to + inside;
                             break;
                         case FileChange.DeleteItem(var relative, var id, var recursive, var holds):
                             structural = true;
@@ -86,7 +96,7 @@ public sealed partial class LibraryStore
                             }
                             else if (Directory.Exists(target))
                             {
-                                ExpectFolder(relative, holds ?? new Dictionary<Guid, string>(), placement: false);
+                                ExpectFolder(relative, holds ?? new Dictionary<Guid, string>(), placement: true);
                                 if (!recursive) { var keep = Path.Combine(target, ".gitkeep"); if (File.Exists(keep)) File.Delete(keep); }
                                 Directory.Delete(target, recursive);
                             }
@@ -117,15 +127,17 @@ public sealed partial class LibraryStore
         if (found != id) throw new InvalidDataException($"The file at {relative} holds a different note; it was left alone.");
     }
 
-    // Every note file in a folder must be one the database has there too (and, for a move, at the same place inside it);
+    // Every note file in a folder must be one the database has there too (with placement, at the same place inside it);
     // otherwise moving or deleting the folder would carry off a note the database keeps somewhere else. The files on
-    // disk are read, not this store's index, which can be behind them.
-    private void ExpectFolder(string relative, IReadOnlyDictionary<Guid, string> holds, bool placement)
+    // disk are read, not this store's index, which can be behind them. Returns how many note files it found.
+    private int ExpectFolder(string relative, IReadOnlyDictionary<Guid, string> holds, bool placement)
     {
         var folder = paths.Resolve(relative);
-        if (!Directory.Exists(folder)) return;
+        if (!Directory.Exists(folder)) return 0;
+        var count = 0;
         foreach (var file in NoteFiles(folder))
         {
+            count++;
             var path = Path.GetRelativePath(paths.Root, file).Replace('\\', '/');
             var inside = path[relative.Length..];
             Guid? id;
@@ -134,6 +146,7 @@ public sealed partial class LibraryStore
             if (id is not { } found || !holds.TryGetValue(found, out var expected) || (placement && !string.Equals(expected, inside, PathComparison)))
                 throw new InvalidDataException($"The files hold a note at {path} that the database doesn't have there; the folder was left alone.");
         }
+        return count;
     }
 
     // The note files under a folder as the library sees them: extensions matched ignoring case as Discover does (*.md
@@ -162,8 +175,90 @@ public sealed partial class LibraryStore
             // What's moved, and the folder it goes into, must be on disk too, or the files couldn't follow.
             if (from is not null && !Directory.Exists(paths.Resolve(from)) && !File.Exists(paths.Resolve(from))) throw new FileNotFoundException();
             if (!Directory.Exists(Path.GetDirectoryName(destination))) throw new DirectoryNotFoundException();
-            if (from is not null && CaseOnlyChange(paths.Resolve(from), destination)) return;
+            if (from is not null && SameNameOtherCase(from, to))
+            {
+                // The item keeps its own name, but on a volume that minds case another entry may hold the new one.
+                var own = Path.GetFileName(paths.Resolve(from));
+                var name = Path.GetFileName(destination);
+                if (Directory.EnumerateFileSystemEntries(Path.GetDirectoryName(destination)!).Select(Path.GetFileName)
+                    .Any(entry => entry!.Equals(name, StringComparison.OrdinalIgnoreCase) && entry != own))
+                    throw new LibraryConflictException("The destination already exists.");
+                return;
+            }
             EnsureAvailable(destination);
+        }
+    }
+
+    /// <summary>
+    /// Refuses to let a bulk delete take a folder holding anything but the notes the database put there and .gitkeep
+    /// markers: another file, a hidden file or folder, a link, or a note the database doesn't hold. Those were never shown
+    /// to whoever reviewed the delete, Git doesn't keep the other files, and the file store refuses them too.
+    /// </summary>
+    internal void EnsureDeletable(string relative, IReadOnlyDictionary<Guid, string> holds)
+    {
+        lock (gate)
+        {
+            var full = paths.Resolve(relative);
+            if (!Directory.Exists(full)) return;
+            var pending = new Stack<string>([full]);
+            while (pending.TryPop(out var folder))
+                foreach (var entry in Directory.EnumerateFileSystemEntries(folder))
+                {
+                    LibraryPaths.RejectLink(entry);
+                    var name = Path.GetFileName(entry);
+                    if (Directory.Exists(entry))
+                    {
+                        if (name.StartsWith('.')) throw new LibraryConflictException("This folder contains hidden content; review it outside Slate.");
+                        pending.Push(entry);
+                    }
+                    else if (name != ".gitkeep" && (name.StartsWith('.') || !name.EndsWith(".md", StringComparison.OrdinalIgnoreCase)))
+                        throw new LibraryConflictException("This folder contains unsupported files; review them outside Slate.");
+                }
+            EnsureFolderHolds(relative, holds);
+        }
+    }
+
+    /// <summary>
+    /// Refuses to let a folder go or move (before any listener hears of it) unless every note file in it on disk is one the
+    /// database holds there, at the same place: the export would refuse it after the change committed otherwise.
+    /// </summary>
+    internal void EnsureFolderHolds(string relative, IReadOnlyDictionary<Guid, string> holds)
+    {
+        lock (gate)
+        {
+            try { ExpectFolder(relative, holds, placement: true); }
+            catch (InvalidDataException exception) { throw new LibraryConflictException(exception.Message); }
+        }
+    }
+
+    /// <summary>
+    /// Refuses a folder move (before any listener hears of it) unless the folder on disk holds exactly the notes the
+    /// database has there, each at its place, none missing, and everything the library reads in it (any other file it
+    /// carries along included) is still a path the library accepts at its new place, such as within the length limit.
+    /// </summary>
+    internal void EnsureFolderMovable(string from, string to, IReadOnlyDictionary<Guid, string> holds)
+    {
+        lock (gate)
+        {
+            var full = paths.Resolve(from);
+            if (!Directory.Exists(full)) return;
+            int found;
+            try { found = ExpectFolder(from, holds, placement: true); }
+            catch (InvalidDataException exception) { throw new LibraryConflictException(exception.Message); }
+            // A note the files lack would be left behind for good: the move carries only what's on disk.
+            if (found != holds.Count) throw new LibraryConflictException("The files are missing a note the database has in this folder; the folder was left alone.");
+            foreach (var entry in VisibleEntries(full)) paths.Resolve(to + "/" + Path.GetRelativePath(full, entry).Replace('\\', '/'));
+        }
+    }
+
+    // What the library reads under a folder, as Discover walks it: hidden entries skipped and links never entered.
+    private static IEnumerable<string> VisibleEntries(string directory)
+    {
+        foreach (var entry in new DirectoryInfo(directory).EnumerateFileSystemInfos())
+        {
+            if (entry.Name.StartsWith('.') || entry.LinkTarget is not null) continue;
+            yield return entry.FullName;
+            if (entry is DirectoryInfo folder) foreach (var inner in VisibleEntries(folder.FullName)) yield return inner;
         }
     }
 
