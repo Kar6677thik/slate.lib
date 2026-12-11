@@ -34,9 +34,12 @@ public sealed class NoteShareStoreTests
         Assert.Null(store.Open(token, count: false));
         Assert.Empty(store.ListFolder("Science"));
 
+        // While the closure isn't written down, the next sweep (as before any folder move) refuses rather than reporting nothing to do.
+        Assert.ThrowsAny<Exception>(() => store.CloseFolders("Elsewhere", _ => true));
+
         // A restart before anything is written (the folder back at its old path by then) still finds the link closed.
         var restarted = new NoteShareStore(file);
-        Assert.Equal(0, restarted.CloseFolders(null, _ => true));
+        Assert.ThrowsAny<Exception>(() => restarted.CloseFolders(null, _ => true)); // Still can't write it down, so still refusing.
         Assert.Null(restarted.Open(token, count: false));
 
         // Once writes work again, the closure is written into the share file itself.

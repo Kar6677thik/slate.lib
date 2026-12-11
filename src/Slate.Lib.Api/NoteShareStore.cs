@@ -149,6 +149,9 @@ public sealed class NoteShareStore(string file, Func<DateTimeOffset>? now = null
         lock (gate)
         {
             var at = now();
+            // Closures an earlier sweep couldn't write down are written now, or this throws: a folder move waits for them.
+            var pending = Load();
+            if (closing.Count > 0) Write(pending with { Shares = [.. Pruned(pending.Shares, at)] });
             folders = [.. Load().Shares.Where(s => s.Folder is not null && Works(s, at)).Select(s => s.Folder!).Distinct(StringComparer.OrdinalIgnoreCase)];
         }
         var gonePaths = folders.Where(folder => Within(folder, gone) || !exists(folder)).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -233,6 +236,9 @@ public sealed class NoteShareStore(string file, Func<DateTimeOffset>? now = null
         File.WriteAllText(temporary, JsonSerializer.Serialize(document, Json));
         File.Move(temporary, file, overwrite: true);
         closing.Clear();
-        File.Delete(ClosingFile);
+        // The share file now holds every closure the side file lists, so a side file that can't be removed yet is harmless:
+        // the next load folds it in again and the next write tries again.
+        try { File.Delete(ClosingFile); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
     }
 }
