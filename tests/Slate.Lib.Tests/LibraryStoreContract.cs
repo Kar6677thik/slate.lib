@@ -790,6 +790,22 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
     }
 
     [Fact]
+    public async Task ABulkChangeIsRefusedIfItsDestinationFolderLeftTheDatabase()
+    {
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var (store, _, db) = OpenBoth(fixture);
+        store.CreateFolder(new("", "Target"));
+        var preview = store.PreviewBulk(new(Guid.NewGuid(), "copy", ["Science/Databases/Note.md"], "Target"));
+        // Gone from the database, though its directory is still on disk (an export that failed).
+        await db.ExecuteAsync("delete from folders where path = 'Target'");
+        Assert.Throws<LibraryPreconditionException>(() => store.ApplyBulk(new(preview.OperationId, preview.Fingerprint)));
+        Assert.Equal(1, store.NoteCount);
+        Assert.Equal("prepared", store.BulkStatus(preview.OperationId).State);
+        Assert.Equal(0, store.ExportFailures);
+    }
+
+    [Fact]
     public void ACaseOnlyBulkRenameIsRefusedIfTheNewNameIsTakenOnDisk()
     {
         if (Unavailable) return;

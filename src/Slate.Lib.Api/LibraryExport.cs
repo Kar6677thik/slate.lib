@@ -74,6 +74,11 @@ public sealed partial class LibraryStore
                             else ExpectFolder(from, holds ?? new Dictionary<Guid, string>(), placement: true);
                             if (SameNameOtherCase(from, to)) MoveThroughTemp(paths.Resolve(from), paths.Resolve(to), id is null);
                             else MovePhysical(paths.Resolve(from), paths.Resolve(to), id is null);
+                            // The notes moved are where the move put them now, so a write that follows (a rewritten link, an
+                            // alias) isn't taken for a second copy. Where the volume ignores case, the old spelling of a
+                            // case-only rename still finds the same file. The index is rebuilt afterwards either way.
+                            if (id is { } moved) notes[moved] = to;
+                            else foreach (var (holding, inside) in holds ?? new Dictionary<Guid, string>()) notes[holding] = to + inside;
                             break;
                         case FileChange.DeleteItem(var relative, var id, var recursive, var holds):
                             structural = true;

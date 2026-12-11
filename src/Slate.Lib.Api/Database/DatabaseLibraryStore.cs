@@ -618,6 +618,9 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
             if (root.IsDirectory && preview.Operation == "delete")
                 files.EnsureDeletable(root.Path, root.Notes.ToDictionary(id => id, id => notes[id].Path[root.Path.Length..]));
             if (root.Target is not { } target) continue;
+            // The folder it goes into must still be there, in the database and not only on disk.
+            if (Parent(target) is { Length: > 0 } parent && !tx.FolderStored(parent))
+                throw new LibraryPreconditionException("The destination folder changed since the preview. Preview the selection again.");
             if (!(rename && target.Equals(root.Path, StringComparison.OrdinalIgnoreCase))) tx.EnsureAvailable(target);
             files.EnsureFreeOnDisk(preview.Operation is "copy" or "duplicate" ? null : root.Path, target);
         }
@@ -877,6 +880,9 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         public LibraryNote? NoteById(Guid id) => Notes("kind = 'note' and id = @id", ("id", id)).FirstOrDefault();
 
         public List<LibraryNote> AllNotes() => Notes("kind = 'note'");
+
+        /// <summary>Whether this exact folder path is stored.</summary>
+        public bool FolderStored(string path) => Rows("select exists (select 1 from folders where path = @path)", r => r.GetBoolean(0), ("path", path))[0];
 
         public BulkRecord? Bulk(Guid id) =>
             Rows("select preview::text, plan::text, state from bulk_operations where id = @id for update", ReadBulk, ("id", id)).FirstOrDefault();
