@@ -12,6 +12,15 @@ public sealed partial class LibraryStore
     private string OperationRoot => git?.OperationStatePath ?? Path.Combine(paths.Root, ".slate", "operations");
     private string OperationDirectory(Guid id) => Path.Combine(OperationRoot, id.ToString("D"));
 
+    /// <summary>
+    /// Bulk operations the database store prepared while it served the library (phase 3 of docs/STORAGE.md), looked up
+    /// after switching back: their IDs stay used, their status is still answered, and a retry of one the database applied
+    /// still reports it completed. Null while the database was never the source.
+    /// </summary>
+    public Func<Guid, (BulkPreview Preview, string State)?>? EarlierBulkOperations { get; set; }
+
+    private (BulkPreview Preview, string State)? Earlier(Guid id) => Directory.Exists(OperationDirectory(id)) ? null : EarlierBulkOperations?.Invoke(id);
+
     /// <summary>Whether this store has a journal for the operation (prepared, applied or rolled back).</summary>
     internal bool HasBulkOperation(Guid id) { lock (gate) return Directory.Exists(OperationDirectory(id)); }
 
@@ -26,7 +35,7 @@ public sealed partial class LibraryStore
                 throw new ArgumentException("Select between one and 500 items and a supported operation.");
             if (request.Operation == "rename" && (request.Paths.Count != 1 || string.IsNullOrWhiteSpace(request.NewName))) throw new ArgumentException("Rename one item at a time with a new name.");
             var directory = OperationDirectory(request.OperationId);
-            if (Directory.Exists(directory)) throw new LibraryConflictException("That operation ID has already been used.");
+            if (Directory.Exists(directory) || Earlier(request.OperationId) is not null) throw new LibraryConflictException("That operation ID has already been used.");
             var requested = request.Paths.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             foreach (var path in requested) _ = ExistingItem(path, out _);
             // Parent selection subsumes descendants; it must never operate on a descendant twice.
@@ -136,6 +145,12 @@ public sealed partial class LibraryStore
         git?.FlushAsync(this).GetAwaiter().GetResult();
         lock (gate)
         {
+            if (Earlier(request.OperationId) is { } earlier)
+            {
+                if (earlier.Preview.Fingerprint != request.Fingerprint) throw new LibraryPreconditionException("The operation preview changed.");
+                if (earlier.State == "committed") return new(request.OperationId, "completed", earlier.Preview.Items, earlier.Preview.NoteCount);
+                throw new LibraryConflictException("This operation was prepared before the library changed stores. Preview the selection again.");
+            }
             var directory = OperationDirectory(request.OperationId); var record = ReadBulk(directory);
             if (record.Preview.Fingerprint != request.Fingerprint) throw new LibraryPreconditionException("The operation preview changed.");
             if (record.State == "committed") return new(request.OperationId, "completed", record.Preview.Items, record.Preview.NoteCount);
@@ -191,7 +206,7 @@ public sealed partial class LibraryStore
     /// <summary>The reviewed operation kind (move, copy, duplicate, delete, rename) of a journaled bulk operation.</summary>
     public string BulkOperationKind(Guid operationId)
     {
-        lock (gate) return ReadBulk(OperationDirectory(operationId)).Preview.Operation;
+        lock (gate) return Earlier(operationId)?.Preview.Operation ?? ReadBulk(OperationDirectory(operationId)).Preview.Operation;
     }
 
     /// <summary>Every note at a path: the note itself, or all notes under a folder.</summary>
@@ -210,6 +225,8 @@ public sealed partial class LibraryStore
     {
         lock (gate)
         {
+            if (Earlier(operationId) is { } earlier)
+                return new(operationId, earlier.State == "committed" ? "completed" : earlier.State, earlier.Preview.Items, earlier.Preview.NoteCount);
             var record = ReadBulk(OperationDirectory(operationId));
             return new(operationId, record.State == "committed" ? "completed" : record.State, record.Preview.Items, record.Preview.NoteCount);
         }

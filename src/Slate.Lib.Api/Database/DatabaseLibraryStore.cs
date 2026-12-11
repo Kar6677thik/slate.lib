@@ -21,8 +21,15 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     private static readonly UTF8Encoding Utf8 = new(false, true);
     private static readonly IReadOnlyList<FileChange> NoFiles = [];
     private long exportFailures;
+    // A change reached the database but not the files, and no export check has caught them up since. Which changes
+    // those were isn't kept across a restart, so until the first full check the files count as behind.
+    private volatile bool behind = true;
 
     public Guid LibraryId => files.LibraryId;
+    /// <summary>The comment storage serving beside this store; a refresh waits for its unwritten files too.</summary>
+    public DatabaseCommentFiles? Comments { get; set; }
+    /// <summary>The file store this store writes through to.</summary>
+    internal LibraryStore Files => files;
     public string LibraryVersion => files.LibraryVersion;
     public event Action<string?>? FoldersChanged { add => files.FoldersChanged += value; remove => files.FoldersChanged -= value; }
 
@@ -38,18 +45,28 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     /// written where the database puts it, with its exact source, moved there first if the files hold it elsewhere. Every
     /// repair is its own change to the files, so one that can't be made (a different note in the way, say) is counted and
     /// the rest still go ahead. Nothing on disk is ever deleted: a note or folder the database doesn't have is reported, not
-    /// removed, since it may hold work the database never saw. Runs under the writer lock, so no change interleaves.
+    /// removed, since it may hold work the database never saw. The exception is a note the database had and deleted (its
+    /// versions are kept): its file is what a delete whose write-through failed left behind, and it's removed. Runs under
+    /// the writer lock, so no change interleaves.
     /// </summary>
-    public ExportCheck VerifyExport() => files.WithWriterLock(() =>
+    public ExportCheck VerifyExport() => VerifyExport(null);
+
+    /// <summary>The files were found to hold what the database does (the first switch compares them), so none are behind.</summary>
+    internal void Verified() => behind = false;
+
+    /// <param name="leave">Relative paths left as the files hold them: a Git import's changes, about to be taken in.</param>
+    private ExportCheck VerifyExport(IReadOnlySet<string>? leave) => files.WithWriterLock(() =>
     {
         List<string> folders;
         List<LibraryNote> notes;
+        HashSet<Guid> deleted;
         using (var connection = source.OpenConnection())
         using (var transaction = connection.BeginTransaction(System.Data.IsolationLevel.RepeatableRead))
         {
             var tx = new Transaction(connection, transaction, assets);
             folders = tx.Rows("select path from folders", r => r.GetString(0));
             notes = tx.AllNotes();
+            deleted = [.. tx.Rows("select distinct v.item_id from item_versions v where not exists (select 1 from items i where i.id = v.item_id)", r => r.GetGuid(0))];
             transaction.Commit();
         }
         // The files as they are now, not as this store last saw them.
@@ -68,14 +85,19 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         foreach (var folder in folders.OrderBy(path => path.Count(c => c == '/')).ThenBy(path => path, StringComparer.Ordinal))
         {
             if (onDisk.Remove(folder)) { present.Add(folder); continue; }
+            // Before a Git import, a folder Git emptied or removed is left as Git has it: it mustn't come back with the
+            // import. Any other folder the files are missing is one whose write-through failed, and is made.
+            if (leave is not null && leave.Any(path => path.StartsWith(folder + "/", StringComparison.Ordinal))) continue;
             // The same folder spelled another way, where the volume ignores case, can't be put right by making it again.
             if (Directory.Exists(paths.Resolve(folder))) { failed++; continue; }
             Repair(new FileChange.AddFolder(folder));
         }
 
         var held = disk.Notes.ToDictionary(note => note.Id);
+        bool Left(string path) => leave?.Contains(path) == true;
         foreach (var note in notes.OrderBy(note => note.Path, StringComparer.Ordinal))
         {
+            if (held.TryGetValue(note.Id, out var left) && (Left(left.Path) || Left(note.Path)) || Left(note.Path)) { held.Remove(note.Id); continue; }
             if (!held.Remove(note.Id, out var copy)) { Repair(new FileChange.WriteNote(note.Id, note.Path, note.Markdown)); continue; }
             var moved = !string.Equals(copy.Path, note.Path, StringComparison.Ordinal);
             if (!moved && copy.Source == note.Markdown) continue;
@@ -86,13 +108,19 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         }
         // An empty folder is kept in Git only by its marker, which an export that stopped partway may not have written.
         // Checked once the notes are back where they belong, so a folder emptied only for now isn't given one.
-        foreach (var folder in present)
+        foreach (var folder in leave is null ? present : [])
         {
             var full = paths.Resolve(folder);
             if (!File.Exists(Path.Combine(full, ".gitkeep")) && Directory.Exists(full) && !Directory.EnumerateFileSystemEntries(full).Any())
                 Repair(new FileChange.AddFolder(folder));
         }
+        foreach (var stale in held.Values.Where(note => deleted.Contains(note.Id) && !Left(note.Path)).ToList())
+        {
+            Repair(new FileChange.DeleteItem(stale.Path, stale.Id, false));
+            held.Remove(stale.Id);
+        }
         var extra = held.Values.Select(note => note.Path).Concat(onDisk).Order(StringComparer.Ordinal).ToList();
+        if (failed == 0 && leave is null) behind = false;
         return new ExportCheck(notes.Count + folders.Count, rewritten, failed, extra);
     });
 
@@ -233,8 +261,63 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
 
     // The files changing outside Slate (a Git pull or restore): the file store rereads them and the copy catches up, even
     // after a refresh that failed partway, until Git writes to the database.
-    public void Refresh() => Delegate(() => { files.Refresh(); return 0; });
-    public void RefreshAfterGitImport(IReadOnlyList<string> changedPaths) => Delegate(() => { files.RefreshAfterGitImport(changedPaths); return 0; });
+    /// <summary>
+    /// Rereads the files and takes them into the database. While a change the database holds hasn't reached the files
+    /// (its write-through failed and no export check has caught up yet), that would put the older file back over it, so
+    /// the refresh is refused until the export check has run. A Git import isn't refused: its changes have to be taken in.
+    /// </summary>
+    public void Refresh() => files.WithWriterLock(() =>
+    {
+        // Checked under the writer lock and the comment storage's lock (the order the import takes them), so neither a
+        // note nor a comment whose write-through fails can land between the check and the import.
+        int Guarded()
+        {
+            if (behind || Comments?.Behind == true)
+                throw new LibraryConflictException("Some changes saved in the library haven't reached its files yet; the export check catches them up within a minute. Refresh again then.");
+            return Delegate(() => { files.Refresh(); return 0; });
+        }
+        if (Comments is { } comments)
+            lock (comments.Lock) return Guarded();
+        return Guarded();
+    });
+
+    /// <summary>
+    /// Takes in what a Git import changed. Changes the database holds that never reached the files are written to them
+    /// first, except where Git just changed the same file, so the import (which reads every file) doesn't undo them.
+    /// One that still can't be written is logged by the export check's count; the import goes ahead, since Git's
+    /// changes are already in the files.
+    /// </summary>
+    public void RefreshAfterGitImport(IReadOnlyList<string> changedPaths) => files.WithWriterLock(() =>
+    {
+        try { files.RefreshAfterGitImport(changedPaths); }
+        finally
+        {
+            if (GitImport is { } import) import(changedPaths);
+            else afterWrite();
+        }
+        return 0;
+    });
+
+    /// <summary>Takes a Git import into the database, leaving the paths it changed as Git has them (FileImport.Run).</summary>
+    public Action<IReadOnlyCollection<string>>? GitImport { get; set; }
+
+    /// <summary>
+    /// Writes to the files what the database holds that they missed, except at the paths given; false if anything still
+    /// couldn't be written. Folders are left as the files have them. Called by the import, under its locks.
+    /// </summary>
+    /// After a restart nothing records which changes those were, so the whole library is checked (the files count as behind
+    /// until a full check has run).
+    internal bool CatchUpBeforeImport(IReadOnlySet<string> leave)
+    {
+        var caughtUp = true;
+        if (behind)
+        {
+            try { caughtUp = VerifyExport(leave).Failed == 0; }
+            catch (Exception exception) when (exception is not OperationCanceledException) { caughtUp = false; }
+        }
+        if (Comments is { Behind: true } comments && comments.CatchUp(leave) > 0) caughtUp = false;
+        return caughtUp;
+    }
 
     private T Delegate<T>(Func<T> change)
     {
@@ -790,6 +873,18 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
 
     public string BulkOperationKind(Guid operationId) => BulkRecordOf(operationId)?.Preview.Operation ?? files.BulkOperationKind(operationId);
 
+    /// <summary>
+    /// The preview and state of a bulk operation this store prepared, so that after switching back the file store still
+    /// answers its status and retries, and never takes its ID for another operation.
+    /// </summary>
+    public static (BulkPreview Preview, string State)? EarlierBulkOperation(NpgsqlDataSource source, Guid id)
+    {
+        using var command = source.CreateCommand("select preview::text, state from bulk_operations where id = @id");
+        command.Parameters.AddWithValue("id", id);
+        using var reader = command.ExecuteReader();
+        return reader.Read() ? (System.Text.Json.JsonSerializer.Deserialize<BulkPreview>(reader.GetString(0), BulkJson)!, reader.GetString(1)) : null;
+    }
+
     private BulkRecord? BulkRecordOf(Guid id)
     {
         using var command = Command("select preview::text, plan::text, state from bulk_operations where id = @id", ("id", id));
@@ -842,6 +937,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException or LibraryConflictException)
             {
                 Interlocked.Increment(ref exportFailures);
+                behind = true;
             }
         }
         return done.Result;

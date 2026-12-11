@@ -385,4 +385,12 @@ export interface DatabaseStatus {
     comparison?: { checkedAt: string; items: number; folders: number; missing: number; extra: number; different: number } | null;
     detail?: string | null;
   } | null;
+  /** Which store serves the library, and while the database serves, the last check that the files match it. */
+  store?: {
+    serving: "files" | "database" | string;
+    detail?: string | null;
+    notes?: { checked: number; rewritten: number; failed: number; extra: string[] } | null;
+    comments?: { checked: number; rewritten: number; failed: number; extra: string[] } | null;
+    checkedAt?: string | null;
+  } | null;
 }

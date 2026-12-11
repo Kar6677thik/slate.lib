@@ -25,10 +25,11 @@ Slate's library is moving from Markdown files with Git sync and a Lucene index t
 | --- | --- |
 | `Database__ConnectionString` | An Npgsql connection string. When it's empty, the database is off and `/v1/database` reports `NotConfigured`. |
 | `Database__Mirror` | `false` stops the phase 2 copy (below). On by default when the database is configured. |
+| `Library__Store` | `files` (the default) or `database`: which store serves the library. See "The switch" below. |
 
-When the API starts, it connects in the background and applies any pending migrations. If Postgres isn't reachable, it retries with backoff from 2 seconds up to 60 seconds and reports `Unavailable`. Startup never blocks on the database during phases 1 and 2.
+When the API starts, it connects in the background and applies any pending migrations. If Postgres isn't reachable, it retries with backoff from 2 seconds up to 60 seconds and reports `Unavailable`. While the files serve, startup never blocks on the database (beyond 10 seconds to learn whether it served last). With `Library__Store=database`, startup waits up to two minutes for it, then fails.
 
-`GET /v1/database` reports `state`, `schemaVersion`, `latestSchemaVersion`, `migratedAt`, `detail` and `mirror`. The state is one of `NotConfigured`, `Starting`, `Ready`, `Unavailable` or `Incompatible`. **Settings → Storage** in the web app shows the same thing in one line.
+`GET /v1/database` reports `state`, `schemaVersion`, `latestSchemaVersion`, `migratedAt`, `detail`, `mirror` and `store`. The state is one of `NotConfigured`, `Starting`, `Ready`, `Unavailable` or `Incompatible`. **Settings → Storage** in the web app shows the same thing in one line.
 
 ## The copy (phase 2)
 
@@ -43,7 +44,7 @@ While the Markdown library is still the source of truth, the API keeps a copy of
 - **Notes with a NUL character.** Postgres text can't hold NUL, so a note with one (only an outside edit can make one; Slate refuses to save it) is left out of the copy and reported. While it's left out, its row in the copy is gone (its `item_versions` rows stay); once the NUL is removed, the next run copies it again, numbering on from its earlier versions. Until cutover, Git holds every note's real history, and the copy's `item_versions` only record the changes the mirror saw. Restoring an older version that has one drops the NUL. A YAML escape that decodes to NUL (`title: "E\0x"`) is different: Slate drops the NUL when it reads the front matter, so the title is `Ex` everywhere (and a value that was only NULs counts as absent), and the note is copied like any other.
 - **Failure reasons.** `mirror.detail` shows a reason as is only when it is one of the mirror's own (a different library, an incomplete reread). Any other failure shows a general message, and the details, which can name server paths, go to the server log.
 - **Turning it off.** Set `Database__Mirror=false`. The copy stays in the database, unused.
-- **Not yet copied.** Comments, share links, notifications and devices still live in their files. They move at cutover.
+- **Not yet copied.** Share links, notifications and devices still live in their files. Share links and notifications move in step 10; devices stay in their file.
 
 ## The cutover (phase 3, planned)
 
@@ -70,9 +71,9 @@ The work lands in small pull requests, each safe to deploy alone:
 5. Database writes, written through to the files (done). See "Database writes" below.
 6. Replay, the note workflows (answering a question, appending a capture, wiki export, link repair) and attachment cleanup (done). See "Workflows, replay and cleanup" below.
    - 6b. Bulk operations (move, copy, duplicate, rename and delete of a selection), each applied in one transaction, with their plans kept in the database (migration 0004). See "Bulk operations" below.
-7. The export check: it compares the files with the database and rewrites any that differ (done; it runs on a schedule from step 9). See "The export check" below.
-8. Comments in the database, written through to their files (migration 0005) (done; they serve from the database from step 9). See "Comments" below.
-9. The switch itself, with the checks above and switching back. Then production switches. Switching back has to keep what the database recorded about bulk operations (and replay keeps its receipts in files already), so a client retrying an apply, or asking its status, still gets the answer, and an operation ID stays used.
+7. The export check: it compares the files with the database and rewrites any that differ (done). See "The export check" below.
+8. Comments in the database, written through to their files (migration 0005) (done). See "Comments" below.
+9. The switch itself, with the checks above and switching back (done). Then production switches. See "The switch" below.
 10. Shares and notifications.
 11. Git history into `item_versions`.
 
@@ -124,16 +125,34 @@ The database store creates, saves, captures, renames, moves, copies and deletes 
 - **Time.** Postgres keeps time to the microsecond, so comment changes now record time to the microsecond in either store. Files written before then can hold finer times; files and database copies are compared as data, with times in UTC to the microsecond, so those count as the same.
 - **The copy.** The copy from the files brings each note's comments across too, and the check compares them. It runs again when a comment file changes, not only when notes do. A file with a NUL character is left out and reported, as notes are. Two files that use the same thread or comment ids (a file copied by hand) stop the copy, with their ids named, before it changes anything. New comments drop NUL characters, which the database can't hold.
 
+### The switch (step 9)
+
+`Library__Store` chooses the store, and the database records which one serves (`library.store`, with `cutover_at`). The API decides once at startup (`LibraryCutover.Decide`), before it serves anything:
+- **The first switch** (`database`, while the database records `files`). The files are copied into the database one last time, with every comment, and the copy is checked as the copy always is: every note, folder, attachment link, listing and comment, and every read the API makes, through both stores. Only an exact match switches; the database then records that it serves. Anything else (a difference, a note the database can't hold, a comment file that can't be read, another library in the database) keeps the files serving, and `store.detail` and the server log say why. Fix it and restart.
+- **While the database serves.** Notes, folders and comments are read and written in the database and written through to the files, which Git keeps committing. Each start runs the export check before serving, and it runs again every minute (`ExportCheckService`); `store` reports the last result and how many write-throughs failed since startup. The phase 2 copy is off.
+- **Changes made to the files outside Slate** (a Git pull, import or restore) are taken into the database when the library rereads them, under the writer lock, as the copy would take them. Until that import succeeds, a marker beside the library (`.slate/database-import-pending`, never committed) keeps it pending across restarts, and the export check waits rather than write the database's older notes back over the files. The import holds the comment storage's lock too, so a comment saved meanwhile isn't undone by the older copy it read, and it takes everything or nothing: a file the database can't store (one with a NUL character) leaves it pending, rather than making a note vanish from what's served. The export check settles a waiting import and checks the files under one hold of the writer lock, so no outside change can slip in between. A plain refresh is refused while a change the database holds hasn't reached the files (a note or comment write-through failed and no export check has caught up since), since it would put the older file back over it; the check and the import happen under one hold of the writer lock. A Git import isn't refused. Before it's taken in, the changes the files missed are written to them, except where Git changed the same file (a note or a comment file): there the Git change wins. A folder Git emptied or removed is left as Git has it; any other folder the files are missing is made. Which changes the files missed isn't kept across a restart, so until a full export check has run (or the first switch has compared the copies) every note, folder and comment file is checked, and a plain refresh waits for that check. If one still can't be written, the import waits (pending, with Git's paths kept in its marker) rather than take the stale file in over the database's value; the export check retries it every minute.
+- **Switching back** (`files`, while the database records `database`). The export check brings the files up to date from the database first, notes, folders and comment files alike. A note the database deleted whose file is still there (the delete's write-through failed) is removed, and so are comments the database deleted on a note it has or had: the database keeps every note's versions, so it can tell a delete the files missed from work it never saw. Anything else the database doesn't have is left alone and logged. Only if every repair succeeded does the database record that the files serve; otherwise the database goes on serving and `store.detail` says why. The database's bulk operations stay answerable from the file store: their status, a retry of one the database applied (reported completed), and their IDs, which stay used. One the database only prepared has to be previewed again. Replay's receipts were in files throughout.
+- **The database that served last.** While the database serves, a marker beside the library (`.slate/database-serves`, never committed) says so. The first switch writes it before the database records the switch, so a marker that can't be written leaves nothing switched; any later start that can't write it fails. If the files are asked to serve and the database can't be reached to bring them up to date (or no connection string is set at all), startup fails rather than serve files that may be missing its latest changes; once the database is back, switching back runs as above and removes the marker. Without the marker, an unreachable database just leaves the files serving. While the files serve after a switch back, a bulk operation ID is checked against the database's records, and the request fails (503) if it can't be reached, rather than treat the ID as unused.
+- **Status.** `store` carries the startup export check's result from the start. A problem that stopped a check (an import still waiting, a file that couldn't be read) is cleared by the next check that runs; a refused switch is reported until the next start.
+- **Unreadable files.** A file the export check can't read (one the library's own checks refuse) stops the check until it's fixed; the library is still served, and `store.detail` says what stopped it. Switching back is refused while that's so.
+
 ### Follow-up list
 
-Minor findings from review, left for later. Before step 9, a pull request merges once CI passes and no serious finding is open; minor ones go here. Step 9 is reviewed in full, and these are looked at again then.
+Minor findings from review, left for later. From step 9 on, every pull request is reviewed in full again.
 - **From #34 (bulk operations):**
   - A folder that moves can hold two entries whose names differ only in case on a case-sensitive volume; the move preflight doesn't check that they'd still be told apart at the new place.
   - Links (symlinks) under a moving folder are refused by the delete preflight but not looked at by the move preflight.
   - A regular file at the source path of a planned folder isn't named in the refusal; the change still fails safely.
   - The folder preflight walks every entry under the folder on disk, with no cap. A folder with a very large number of non-note files would make it slow.
 - **From #35 (export check and comments):**
-  - One unreadable Markdown file makes the reread at the start of `VerifyExport` fail, so nothing is checked or repaired until it's fixed. It should record such files, leave them alone, and still repair the rest. Decide how they're reported before step 9 schedules the check.
+  - One unreadable Markdown file stops the export check until it's fixed (it's reported in `store.detail`, and the library is still served). Repairing everything else around such a file would be better.
+- **From #36 (the switch):**
+  - A comment change reads the thread set under the comment store's own lock and saves under the storage lock, so an import of outside changes that commits in between can be undone by the change. Hold one lock across the read and the save.
+  - After a switch back, if the API restarts while the database is down, it serves the files without the lookup of the database's bulk operation IDs, since the marker is gone. Keep a separate marker until the database's operations are no longer needed.
+  - While an import of outside changes waits (its marker set), the export check and switching back wait, but ordinary saves don't. A save of a note whose outside edit is still waiting writes over that edit (the database's revision is still current). Saves of notes with a waiting import should be refused.
+  - If the database commits the first switch but the acknowledgement is lost, the switch is treated as refused: the marker is removed and the files serve while the database records that it does. Check the record again before serving the files.
+  - The file store reads every note when the API starts, so a Markdown file it refuses (not UTF-8, say) stops startup whichever store serves. Slate only writes files it can read, so this needs an outside edit; letting the database serve regardless would be better.
+  - Git records a fast-forward as done before the database import's marker is written; a crash between the two leaves the pulled change in the files and in Git, but not marked for import. The export check would then write the database's older note back over it (Git still has the pulled version).
 
 ## Migrations
 
