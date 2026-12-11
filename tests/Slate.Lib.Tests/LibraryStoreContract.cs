@@ -596,6 +596,11 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
         var capture = store.Capture(new(Guid.NewGuid(), "With a picture", AssetIds: [asset.Id]));
         Assert.Equal("dot.png", await db.ScalarAsync<string>($"select original_filename from assets where id = '{asset.Id}'"));
         Assert.Equal(1L, await db.ScalarAsync<long>($"select count(*) from item_assets where item_id = '{capture.Id}' and asset_id = '{asset.Id}'"));
+
+        // Once its details can't be read, a save no longer links it, even though the database recorded it earlier.
+        foreach (var file in Directory.EnumerateFiles(Path.Combine(fixture.DerivedRoot, "assets"), asset.Id.ToString("D") + ".json", SearchOption.AllDirectories)) File.Delete(file);
+        store.Update(capture.Id, new(capture.Markdown + "\nEdited.\n", capture.Revision));
+        Assert.Equal(0L, await db.ScalarAsync<long>($"select count(*) from item_assets where item_id = '{capture.Id}'"));
     }
 
     private static List<LibraryEntry> ListAll(LibraryStore files, string folder)

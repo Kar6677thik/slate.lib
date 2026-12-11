@@ -627,24 +627,26 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
                 insert into item_versions (item_id, revision, path, title, body, front_matter, saved_by)
                 values (@id, @revision, @path, @title, @body, @front_matter::jsonb, 'slate')
                 """, ("id", id), ("revision", revision), ("path", path), ("title", title), ("body", markdown), ("front_matter", frontMatter));
-            var referenced = AssetReferences.Extract(path, markdown).Distinct().ToArray();
-            RecordAssets(referenced);
+            var linked = RecordAssets(AssetReferences.Extract(path, markdown).Distinct().ToArray());
             Execute("delete from item_assets where item_id = @id", ("id", id));
-            Execute("insert into item_assets (item_id, asset_id) select @id, id from assets where id = any(@assets)", ("id", id), ("assets", referenced));
+            Execute("insert into item_assets (item_id, asset_id) select @id, id from assets where id = any(@assets)", ("id", id), ("assets", linked));
             return new(id, path, title, markdown, LibraryStore.Revision(id, path, markdown));
         }
 
         // An attachment is uploaded to the asset store, not the database, and a note can use it at once. Its details are
-        // recorded here with the note's links, since after the switch no copy from the files fills them in. A reference
-        // to an attachment the store doesn't have (or can't read) gets no link, as in the copy.
-        private void RecordAssets(IReadOnlyList<Guid> referenced)
+        // recorded here with the note's links, since after the switch no copy from the files fills them in. Returns the
+        // attachments to link: a reference to one the store doesn't have (or can't read) gets no link, as in the copy, even
+        // if the database recorded it earlier. Without an asset store (some tests), the database's own records decide.
+        private Guid[] RecordAssets(Guid[] referenced)
         {
-            if (assets is null) return;
+            if (assets is null) return referenced;
+            var readable = new List<Guid>();
             foreach (var assetId in referenced)
             {
                 AssetMetadata asset;
                 try { asset = assets.ReadMetadata(assetId); }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException or System.Text.Json.JsonException) { continue; }
+                readable.Add(assetId);
                 Execute("""
                     insert into assets (id, original_filename, content_type, byte_size, sha256, extension, inline_image, created_at)
                     values (@id, @name, @type, @size, @hash, @extension, @inline, @created)
@@ -653,6 +655,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
                     """, ("id", asset.Id), ("name", asset.OriginalFilename), ("type", asset.ContentType), ("size", asset.ByteSize),
                     ("hash", asset.Sha256), ("extension", asset.Extension), ("inline", asset.InlineImage), ("created", asset.CreatedAt.ToUniversalTime()));
             }
+            return [.. readable];
         }
 
         private List<LibraryNote> Notes(string where, params (string Name, object Value)[] parameters) =>
