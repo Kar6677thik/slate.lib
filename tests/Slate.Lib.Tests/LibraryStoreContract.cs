@@ -561,6 +561,14 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
         Assert.Equal(1, store.ExportFailures);
         Assert.True(File.Exists(OnDisk("Box/B.md")));
         Assert.True(store.ContainsNote(stray.Id));
+        // The same for a note whose extension is upper case.
+        var upper = store.CreateNote(new("Empty", "C.MD"));
+        store.CreateFolder(new("", "Crate"));
+        File.Move(OnDisk("Empty/C.MD"), OnDisk("Crate/C.MD"));
+        store.Delete(new("Crate", true));
+        Assert.Equal(2, store.ExportFailures);
+        Assert.True(File.Exists(OnDisk("Crate/C.MD")));
+        Assert.True(store.ContainsNote(upper.Id));
 
         // Two notes whose files swapped places aren't moved with their folder as if each were the other.
         store.CreateFolder(new("", "Pair"));
@@ -570,7 +578,7 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
         File.Move(OnDisk("Pair/b.md"), OnDisk("Pair/a.md"));
         File.Move(OnDisk("Pair/tmp.md"), OnDisk("Pair/b.md"));
         store.Rename(new("Pair", "Twins"));
-        Assert.Equal(2, store.ExportFailures);
+        Assert.Equal(3, store.ExportFailures);
         Assert.True(Directory.Exists(OnDisk("Pair")));
 
         // A move into a folder the files don't have is refused before anything changes or any listener hears.

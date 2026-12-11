@@ -120,8 +120,10 @@ public sealed partial class LibraryStore
     {
         var folder = paths.Resolve(relative);
         if (!Directory.Exists(folder)) return;
-        foreach (var file in Directory.EnumerateFiles(folder, "*.md", SearchOption.AllDirectories))
+        // Every file, with its extension matched ignoring case as Discover does (*.md alone misses B.MD on Linux).
+        foreach (var file in Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories))
         {
+            if (!Path.GetExtension(file).Equals(".md", StringComparison.OrdinalIgnoreCase)) continue;
             var path = Path.GetRelativePath(paths.Root, file).Replace('\\', '/');
             if (path.Split('/').Any(segment => segment.StartsWith('.'))) continue; // hidden: never part of the library
             var inside = path[relative.Length..];
