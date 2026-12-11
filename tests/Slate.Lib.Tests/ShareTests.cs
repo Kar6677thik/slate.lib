@@ -20,6 +20,28 @@ public sealed class NoteShareStoreTests
     private sealed record V1Document(int SchemaVersion, IReadOnlyList<V1Stored> Shares);
 
     [Fact]
+    public void AFolderLinkThatCouldNotBeClosedOnDiskStaysClosed()
+    {
+        using var fixture = new TestLibrary();
+        var file = Path.Combine(fixture.DerivedRoot, "shares.json");
+        var store = new NoteShareStore(file);
+        var (_, token) = store.CreateForFolder("Science", new("Science", false, null, null));
+
+        // The share file can't be written while the folder disappears (a directory sits where its temporary file goes).
+        Directory.CreateDirectory(file + ".tmp");
+        var failure = Assert.ThrowsAny<Exception>(() => store.CloseFolders(null, _ => false));
+        Assert.True(failure is IOException or UnauthorizedAccessException, failure.GetType().Name);
+        Assert.Null(store.Open(token, count: false));
+        Assert.Empty(store.ListFolder("Science"));
+
+        // Once writes work again, the folder coming back at the same path doesn't reopen the link, and the closure is written down.
+        Directory.Delete(file + ".tmp");
+        Assert.Null(store.Open(token, count: false));
+        store.Create(fixture.NoteId, new(null, null));
+        Assert.Null(new NoteShareStore(file).Open(token, count: false));
+    }
+
+    [Fact]
     public void TheOlderBuildStillReadsTheFileWithFolderLinksInIt()
     {
         using var fixture = new TestLibrary();

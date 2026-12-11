@@ -45,6 +45,9 @@ public sealed class NoteShareStore(string file, Func<DateTimeOffset>? now = null
     private readonly string file = Path.GetFullPath(file);
     private readonly Func<DateTimeOffset> now = now ?? (() => DateTimeOffset.UtcNow);
     private readonly Lock gate = new();
+    // Links a sweep decided to close but couldn't write down (the share file wasn't writable). They read as closed from then
+    // on, and the next write that succeeds records them, so a folder that comes back at the old path never reopens them.
+    private readonly HashSet<Guid> closing = [];
 
     // Folder links were added without a schema bump. A folder link is written without a noteId at all (never "noteId": null,
     // which the older build's non-nullable Guid would refuse, and with it the whole file), so an older build reads it as a
@@ -145,21 +148,18 @@ public sealed class NoteShareStore(string file, Func<DateTimeOffset>? now = null
             var at = now();
             folders = [.. Load().Shares.Where(s => s.Folder is not null && Works(s, at)).Select(s => s.Folder!).Distinct(StringComparer.OrdinalIgnoreCase)];
         }
-        var closing = folders.Where(folder => Within(folder, gone) || !exists(folder)).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        if (closing.Count == 0) return 0;
+        var gonePaths = folders.Where(folder => Within(folder, gone) || !exists(folder)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (gonePaths.Count == 0) return 0;
         lock (gate)
         {
             var at = now();
             var document = Load();
-            var closed = 0;
-            var shares = Pruned(document.Shares, at).Select(s =>
-            {
-                if (s.Folder is null || !Works(s, at) || !closing.Contains(s.Folder)) return s;
-                closed++;
-                return s with { RevokedAt = at };
-            }).ToArray();
-            if (closed > 0) Write(document with { Shares = shares });
-            return closed;
+            var ids = document.Shares.Where(s => s.Folder is not null && Works(s, at) && gonePaths.Contains(s.Folder)).Select(s => s.Id).ToArray();
+            if (ids.Length == 0) return 0;
+            closing.UnionWith(ids);
+            var updated = Load(); // Now with these closed.
+            Write(updated with { Shares = [.. Pruned(updated.Shares, at)] });
+            return ids.Length;
         }
     }
 
@@ -212,14 +212,18 @@ public sealed class NoteShareStore(string file, Func<DateTimeOffset>? now = null
         if (!File.Exists(file)) return new(1, []);
         var document = JsonSerializer.Deserialize<Document>(File.ReadAllText(file), Json);
         if (document is not { SchemaVersion: 1, Shares: not null }) throw new InvalidDataException("The share link file has an unsupported schema.");
-        return document;
+        if (closing.Count == 0) return document;
+        var at = now();
+        return document with { Shares = [.. document.Shares.Select(s => closing.Contains(s.Id) && s.RevokedAt is null ? s with { RevokedAt = at } : s)] };
     }
 
+    // Every document written came from Load, so a write that succeeds has recorded every pending closure.
     private void Write(Document document)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(file)!);
         var temporary = file + ".tmp";
         File.WriteAllText(temporary, JsonSerializer.Serialize(document, Json));
         File.Move(temporary, file, overwrite: true);
+        closing.Clear();
     }
 }

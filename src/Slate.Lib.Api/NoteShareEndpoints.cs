@@ -102,8 +102,10 @@ public static class NoteShareEndpoints
             return listings;
         });
 
+        // Each read checks the token, the folder and the note's place in it, and takes its copy of the note, all under the
+        // library's writer lock (library, then shares, as everywhere), so a rename can't land between the check and the copy.
         string[] reads = [HttpMethods.Get, HttpMethods.Head];
-        app.MapMethods("/v1/shared/{token}", reads, (HttpContext context, LibraryStore library, NoteShareStore shares, string token) =>
+        app.MapMethods("/v1/shared/{token}", reads, (HttpContext context, LibraryStore library, NoteShareStore shares, string token) => library.WithWriterLock(() =>
         {
             // A HEAD probe (a link preview, a checker) is not a visit.
             var count = HttpMethods.IsGet(context.Request.Method);
@@ -118,10 +120,10 @@ public static class NoteShareEndpoints
             }
             if (share.NoteId is not { } noteId || Read(library, noteId) is not { } note) return Closed();
             return Results.Ok(new SharedNoteView(note.Title, PublicBody(note), share.ExpiresAt));
-        });
-        app.MapMethods("/v1/shared/{token}/assets/{assetId:guid}", reads, (LibraryStore library, NoteShareStore shares, AssetStore assets, string token, Guid assetId) =>
-            shares.Open(token, count: false) is { NoteId: { } noteId } && Read(library, noteId) is { } note ? Attachment(assets, note, assetId) : Closed());
-        app.MapMethods("/v1/shared/{token}/notes/{noteId:guid}", reads, (LibraryStore library, NoteShareStore shares, string token, Guid noteId) =>
+        }));
+        app.MapMethods("/v1/shared/{token}/assets/{assetId:guid}", reads, (LibraryStore library, NoteShareStore shares, AssetStore assets, string token, Guid assetId) => library.WithWriterLock(() =>
+            shares.Open(token, count: false) is { NoteId: { } noteId } && Read(library, noteId) is { } note ? Attachment(assets, note, assetId) : Closed()));
+        app.MapMethods("/v1/shared/{token}/notes/{noteId:guid}", reads, (LibraryStore library, NoteShareStore shares, string token, Guid noteId) => library.WithWriterLock(() =>
         {
             if (FolderNote(library, shares, token, noteId) is not var (share, note)) return Closed();
             var links = new List<SharedNoteLink>();
@@ -133,9 +135,9 @@ public static class NoteShareEndpoints
             }
             catch (InvalidOperationException) { } // No link index: links read as plain text.
             return Results.Ok(new SharedNoteView(note.Title, PublicBody(note), share.ExpiresAt, Links: links, Folder: new(FolderTitle(share.Folder!))));
-        });
-        app.MapMethods("/v1/shared/{token}/notes/{noteId:guid}/assets/{assetId:guid}", reads, (LibraryStore library, NoteShareStore shares, AssetStore assets, string token, Guid noteId, Guid assetId) =>
-            FolderNote(library, shares, token, noteId) is var (_, note) ? Attachment(assets, note, assetId) : Closed());
+        }));
+        app.MapMethods("/v1/shared/{token}/notes/{noteId:guid}/assets/{assetId:guid}", reads, (LibraryStore library, NoteShareStore shares, AssetStore assets, string token, Guid noteId, Guid assetId) => library.WithWriterLock(() =>
+            FolderNote(library, shares, token, noteId) is var (_, note) ? Attachment(assets, note, assetId) : Closed()));
     }
 
     /// <summary>

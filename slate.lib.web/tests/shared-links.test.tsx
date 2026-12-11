@@ -65,3 +65,13 @@ it("never lets a wiki link borrow a Markdown link's note, even with the same des
   expect(screen.queryByRole("link", { name: "outside" })).toBeNull();
   expect(screen.getByRole("link", { name: "inside" })).toHaveAttribute("href", "/s/token/n/e");
 });
+
+it("matches a wiki link with spaces around its target and heading, as the indexer reads it", () => {
+  render(
+    <MarkdownBody
+      source={"[[ Target # One | label ]]"}
+      shared={{ base: "/s/token", href, notes: [{ raw: "[[ Target # One | label ]]", target: "Target", heading: "One", noteId: "f" }] }}
+    />,
+  );
+  expect(screen.getByRole("link", { name: "label" })).toHaveAttribute("href", "/s/token/n/f#one");
+});

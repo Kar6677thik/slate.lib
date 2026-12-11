@@ -62,12 +62,21 @@ function matchLink<T extends { raw: string; target: string; heading?: string | n
   // A wiki link and a Markdown link with the same text can resolve to different notes: only compare like with like.
   const kind = encoded ? "markdown" : "wiki";
   const candidates = links.filter((l) => (l.kind ?? "wiki") === kind);
-  const same = encoded ? (value: string) => decoded(value) === decoded(target) : (value: string) => value === target;
-  return (
-    candidates.find((l) => l.raw === target || l.raw === `[[${target}]]`) ??
-    candidates.find((l) => same(l.target + (l.heading ? "#" + l.heading : ""))) ??
-    candidates.find((l) => same(l.target))
-  );
+  let whole: (l: T) => boolean;
+  let bare: (l: T) => boolean;
+  if (encoded) {
+    const want = decoded(target);
+    whole = (l) => decoded(l.target + (l.heading ? "#" + l.heading : "")) === want;
+    bare = (l) => decoded(l.target) === want;
+  } else {
+    // Trimmed around the # the way the indexer does, so [[ Target # One | label ]] matches; otherwise exactly as written.
+    const hash = target.indexOf("#");
+    const page = (hash < 0 ? target : target.slice(0, hash)).trim();
+    const heading = hash < 0 ? "" : target.slice(hash + 1).trim();
+    whole = (l) => l.target === page && (l.heading ?? "") === heading;
+    bare = (l) => l.target === page;
+  }
+  return candidates.find((l) => l.raw === target || l.raw === `[[${target}]]`) ?? candidates.find(whole) ?? candidates.find(bare);
 }
 const outward = /^(?:https?:|mailto:|#)/i;
 function plain(children: ReactNode): string {
