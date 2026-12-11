@@ -264,6 +264,36 @@ public sealed class CutoverStoreContractTests : IDisposable
     }
 
     [Fact]
+    public void AGitImportWaitsWhileAChangeTheFilesMissedStillCantBeWritten()
+    {
+        if (TestDatabase.Server is null) return;
+        using var fixture = new TestLibrary();
+        var setup = Start(fixture);
+        var serving = Boot(setup, "database");
+        var storage = serving.DatabaseComments!;
+        var comments = new NoteCommentStore(setup.Paths, serving.Library, null, storage);
+        var file = Disk(setup, $".slate/comments/{fixture.NoteId:D}.json");
+        Directory.CreateDirectory(file);
+        comments.Create(fixture.NoteId, new(new(CommentAnchor.Page), "Only in the database."));
+
+        // Git changes another note while the comment file still can't be written: taking the files in now would drop it.
+        var other = serving.Library.CreateNote(new("Empty", "Other", InitialMarkdown: "# Other\n\nBefore.\n"));
+        File.WriteAllText(Disk(setup, "Empty/Other.md"), File.ReadAllText(Disk(setup, "Empty/Other.md")).Replace("Before.", "Pulled."));
+        Assert.Throws<LibraryConflictException>(() => serving.Library.RefreshAfterGitImport(["Empty/Other.md"]));
+        Assert.True(serving.Import!.Pending);
+        Assert.Equal("Only in the database.", storage.Load(fixture.NoteId).Threads.Single().Comments[0].Body);
+        Assert.DoesNotContain("Pulled.", serving.Library.Read(other.Id).Markdown);
+
+        // Once it can be written, the waiting import catches up and takes Git's change in.
+        Directory.Delete(file);
+        Assert.True(serving.Import.Settle(NullLogger.Instance));
+        Assert.False(serving.Import.Pending);
+        Assert.Contains("Only in the database.", File.ReadAllText(file));
+        Assert.Equal("Only in the database.", storage.Load(fixture.NoteId).Threads.Single().Comments[0].Body);
+        Assert.Contains("Pulled.", serving.Library.Read(other.Id).Markdown);
+    }
+
+    [Fact]
     public void AGitImportTakesInTheCommentFilesGitChangedEvenWhileTheirWriteIsPending()
     {
         if (TestDatabase.Server is null) return;

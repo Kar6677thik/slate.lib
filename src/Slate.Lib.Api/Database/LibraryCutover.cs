@@ -44,21 +44,51 @@ public sealed class FileImport(NpgsqlDataSource source, LibraryPaths paths, Libr
     /// </summary>
     public Lock? CommentLock { get; set; }
 
+    /// <summary>
+    /// Before a Git import is taken in, writes to the files the changes the database holds that they missed, leaving
+    /// alone the paths given (Git's changes, which are what's taken in there); false if any still couldn't be written.
+    /// The import then waits, since it would take the stale file in over the database's newer value.
+    /// </summary>
+    public Func<IReadOnlySet<string>, bool>? CatchUp { get; set; }
+
+    public void Run() => Run(null);
+
+    /// <param name="leave">The paths a Git import changed. They're kept in the marker, so an import that has to wait
+    /// still leaves them alone when it's retried.</param>
     // Under the writer lock, so no change commits to the database between the files being read and the import landing.
-    public void Run() => files.WithWriterLock(() =>
+    public void Run(IReadOnlyCollection<string>? leave) => files.WithWriterLock(() =>
     {
         if (CommentLock is { } held)
-            lock (held) Import();
-        else Import();
+            lock (held) Import(leave);
+        else Import(leave);
         return 0;
     });
 
-    private void Import()
+    private void Import(IReadOnlyCollection<string>? leave)
     {
+        // An import already waiting keeps the paths it had to leave alone, along with these.
+        var left = Left() is { } earlier ? new HashSet<string>(earlier.Concat(leave ?? []), StringComparer.Ordinal)
+            : leave is null ? null : new HashSet<string>(leave, StringComparer.Ordinal);
         Directory.CreateDirectory(Path.GetDirectoryName(marker)!);
-        File.WriteAllText(marker, DateTimeOffset.UtcNow.ToString("O"));
+        var lines = new List<string> { DateTimeOffset.UtcNow.ToString("O") };
+        if (left is not null) { lines.Add(LeaveHeader); lines.AddRange(left.Order(StringComparer.Ordinal)); }
+        File.WriteAllLines(marker, lines);
+        if (left is not null && CatchUp is { } catchUp && !catchUp(left))
+            throw new LibraryConflictException("Changes saved in the library that its files missed couldn't be written to them yet, so the files' outside " +
+                "changes wait to be taken in; the export check tries again every minute.");
         LibraryMirror.SyncAsync(source, files.Snapshot(), assets.All().Assets, default, comments.All(), importing: true).GetAwaiter().GetResult();
         File.Delete(marker);
+    }
+
+    private const string LeaveHeader = "leave:";
+
+    // The paths a waiting Git import has to leave alone, from its marker; null when none is waiting or it wasn't Git's.
+    private IReadOnlyList<string>? Left()
+    {
+        if (!Pending) return null;
+        var lines = File.ReadAllLines(marker);
+        var at = Array.IndexOf(lines, LeaveHeader);
+        return at < 0 ? null : lines[(at + 1)..].Where(line => line.Length > 0).ToArray();
     }
 
     /// <summary>Runs a pending import; false if there was one and it failed again.</summary>
@@ -130,6 +160,8 @@ public static class LibraryCutover
         var databaseComments = new DatabaseCommentFiles(source, comments);
         import.CommentLock = databaseComments.Lock;
         store.Comments = databaseComments;
+        store.GitImport = import.Run;
+        import.CatchUp = store.CatchUpBeforeImport;
         void MarkServes()
         {
             Directory.CreateDirectory(Path.GetDirectoryName(serves)!);

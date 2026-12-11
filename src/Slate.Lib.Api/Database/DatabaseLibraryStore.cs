@@ -284,15 +284,33 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     /// </summary>
     public void RefreshAfterGitImport(IReadOnlyList<string> changedPaths) => files.WithWriterLock(() =>
     {
-        var leave = changedPaths.ToHashSet(StringComparer.Ordinal);
+        try { files.RefreshAfterGitImport(changedPaths); }
+        finally
+        {
+            if (GitImport is { } import) import(changedPaths);
+            else afterWrite();
+        }
+        return 0;
+    });
+
+    /// <summary>Takes a Git import into the database, leaving the paths it changed as Git has them (FileImport.Run).</summary>
+    public Action<IReadOnlyCollection<string>>? GitImport { get; set; }
+
+    /// <summary>
+    /// Writes to the files what the database holds that they missed, except at the paths given; false if anything still
+    /// couldn't be written. Folders are left as the files have them. Called by the import, under its locks.
+    /// </summary>
+    internal bool CatchUpBeforeImport(IReadOnlySet<string> leave)
+    {
+        var caughtUp = true;
         if (behind)
         {
-            try { VerifyExport(leave); }
-            catch (Exception exception) when (exception is not OperationCanceledException) { Interlocked.Increment(ref exportFailures); }
+            try { caughtUp = VerifyExport(leave).Failed == 0; }
+            catch (Exception exception) when (exception is not OperationCanceledException) { caughtUp = false; }
         }
-        if (Comments is { Behind: true } comments) comments.CatchUp(leave);
-        return Delegate(() => { files.RefreshAfterGitImport(changedPaths); return 0; });
-    });
+        if (Comments is { Behind: true } comments && comments.CatchUp(leave) > 0) caughtUp = false;
+        return caughtUp;
+    }
 
     private T Delegate<T>(Func<T> change)
     {
