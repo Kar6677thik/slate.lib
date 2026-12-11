@@ -81,6 +81,8 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         foreach (var folder in folders.OrderBy(path => path.Count(c => c == '/')).ThenBy(path => path, StringComparer.Ordinal))
         {
             if (onDisk.Remove(folder)) { present.Add(folder); continue; }
+            // Before a Git import, folders are left as Git has them: one it removed mustn't come back with the import.
+            if (leave is not null) continue;
             // The same folder spelled another way, where the volume ignores case, can't be put right by making it again.
             if (Directory.Exists(paths.Resolve(folder))) { failed++; continue; }
             Repair(new FileChange.AddFolder(folder));
@@ -101,7 +103,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         }
         // An empty folder is kept in Git only by its marker, which an export that stopped partway may not have written.
         // Checked once the notes are back where they belong, so a folder emptied only for now isn't given one.
-        foreach (var folder in present)
+        foreach (var folder in leave is null ? present : [])
         {
             var full = paths.Resolve(folder);
             if (!File.Exists(Path.Combine(full, ".gitkeep")) && Directory.Exists(full) && !Directory.EnumerateFileSystemEntries(full).Any())
@@ -261,10 +263,17 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     /// </summary>
     public void Refresh() => files.WithWriterLock(() =>
     {
-        // Checked under the lock, so a change whose write-through fails can't land between the check and the import.
-        if (behind || Comments?.Behind == true)
-            throw new LibraryConflictException("Some changes saved in the library haven't reached its files yet; the export check catches them up within a minute. Refresh again then.");
-        return Delegate(() => { files.Refresh(); return 0; });
+        // Checked under the writer lock and the comment storage's lock (the order the import takes them), so neither a
+        // note nor a comment whose write-through fails can land between the check and the import.
+        int Guarded()
+        {
+            if (behind || Comments?.Behind == true)
+                throw new LibraryConflictException("Some changes saved in the library haven't reached its files yet; the export check catches them up within a minute. Refresh again then.");
+            return Delegate(() => { files.Refresh(); return 0; });
+        }
+        if (Comments is { } comments)
+            lock (comments.Lock) return Guarded();
+        return Guarded();
     });
 
     /// <summary>

@@ -264,6 +264,29 @@ public sealed class CutoverStoreContractTests : IDisposable
     }
 
     [Fact]
+    public void AGitImportTakesInTheCommentFilesGitChangedEvenWhileTheirWriteIsPending()
+    {
+        if (TestDatabase.Server is null) return;
+        using var fixture = new TestLibrary();
+        var setup = Start(fixture);
+        var serving = Boot(setup, "database");
+        var storage = serving.DatabaseComments!;
+        var comments = new NoteCommentStore(setup.Paths, serving.Library, null, storage);
+        var relative = $".slate/comments/{fixture.NoteId:D}.json";
+        var file = Disk(setup, relative);
+        Directory.CreateDirectory(file);
+        var thread = comments.Create(fixture.NoteId, new(new(CommentAnchor.Page), "Saved in the database."));
+        Assert.True(storage.Behind);
+        Directory.Delete(file);
+
+        // Git brings the same comment file in, with the reply worded differently: Git's version is the one taken in.
+        var pulled = NoteCommentStore.Serialize(storage.Load(fixture.NoteId)).Replace("Saved in the database.", "Changed in Git.");
+        File.WriteAllText(file, pulled);
+        serving.Library.RefreshAfterGitImport([relative]);
+        Assert.Equal("Changed in Git.", storage.Load(fixture.NoteId).Threads.Single(t => t.Id == thread.Id).Comments[0].Body);
+    }
+
+    [Fact]
     public async Task FilesDontServeWhileTheDatabaseThatServedLastCantBeReached()
     {
         if (TestDatabase.Server is null) return;

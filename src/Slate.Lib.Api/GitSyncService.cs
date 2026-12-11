@@ -155,7 +155,7 @@ public sealed partial class GitSyncService
             var decision = library.WithWriterLock(() =>
             {
                 var value = SynchronizeUnderWriterLockAsync(remoteRef, remote, stage, cancellationToken).GetAwaiter().GetResult();
-                if (value.Imported) library.RefreshAfterGitImport(value.ChangedPaths);
+                if (value.Imported) library.RefreshAfterGitImport(value.TouchedPaths);
                 return value;
             });
             if (decision.Imported)
@@ -211,7 +211,9 @@ public sealed partial class GitSyncService
         if (await IsAncestorAsync(remote, local, cancellationToken)) return new("Ahead", false, false, [], local);
         if (!await IsAncestorAsync(local, remote, cancellationToken)) return new("Diverged", false, false, [], local);
 
-        var changed = await ChangedMarkdownPathsAsync(local, remote, cancellationToken);
+        var changed = await ChangedPathsAsync(local, remote, cancellationToken, "*.md");
+        // The comment files too: while the database serves, the import leaves every path Git changed as Git has it.
+        var touched = await ChangedPathsAsync(local, remote, cancellationToken, "*.md", NoteCommentStore.RelativeDirectory + "/*.json");
         await RunRequiredAsync(["update-ref", "refs/slate/import-safety", local], cancellationToken);
         WritePendingImport(new(local, remote));
         var merge = await RunAsync(["merge", "--ff-only", remoteRef], cancellationToken, allowFailure: true);
@@ -226,7 +228,7 @@ public sealed partial class GitSyncService
         var normalized = LibrarySetup.Initialize(paths) > 0;
         CompletePendingImport();
         logger.LogInformation("Remote Git fast-forward imported {Count} changed Markdown paths.", changed.Count);
-        return new("Imported", true, normalized, changed, await HeadAsync("HEAD", cancellationToken) ?? remote);
+        return new("Imported", true, normalized, changed, await HeadAsync("HEAD", cancellationToken) ?? remote) { TouchedPaths = touched };
     }
 
     public async Task<IReadOnlyList<NoteHistoryEntry>> HistoryAsync(Guid id, string currentPath, CancellationToken cancellationToken = default)
@@ -421,9 +423,9 @@ public sealed partial class GitSyncService
         if (!sawIdentity) throw new InvalidDataException("Git import is missing .slate/library.json.");
     }
 
-    private async Task<IReadOnlyList<string>> ChangedMarkdownPathsAsync(string oldHead, string newHead, CancellationToken cancellationToken)
+    private async Task<IReadOnlyList<string>> ChangedPathsAsync(string oldHead, string newHead, CancellationToken cancellationToken, params string[] pathspecs)
     {
-        var output = await RunRequiredAsync(["diff", "--name-status", "-z", "-M", oldHead, newHead, "--", "*.md"], cancellationToken);
+        var output = await RunRequiredAsync(["diff", "--name-status", "-z", "-M", oldHead, newHead, "--", .. pathspecs], cancellationToken);
         var parts = output.StdOut.Split('\0', StringSplitOptions.RemoveEmptyEntries);
         var changed = new List<string>();
         for (var index = 0; index < parts.Length;)
@@ -571,7 +573,11 @@ public sealed partial class GitSyncService
     private sealed record GitResult(int ExitCode, string StdOut, string StdErr);
     private sealed record GitStateFile(string LastAcceptedRemoteHead);
     private sealed record PendingImport(string OldHead, string NewHead);
-    private sealed record SyncDecision(string Relationship, bool Imported, bool NormalizedIds, IReadOnlyList<string> ChangedPaths, string LocalHead);
+    private sealed record SyncDecision(string Relationship, bool Imported, bool NormalizedIds, IReadOnlyList<string> ChangedPaths, string LocalHead)
+    {
+        /// <summary>Every library file the import changed (notes and comment files), for the store to take in as Git has them.</summary>
+        public IReadOnlyList<string> TouchedPaths { get; init; } = ChangedPaths;
+    }
 }
 
 public sealed class GitBackgroundService(GitSyncService git, ILibraryStore library, ILogger<GitBackgroundService> logger, IOptions<GitOptions> options) : BackgroundService
