@@ -191,12 +191,15 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         if (request.LibraryVersion != LibraryVersion) throw new LibraryPreconditionException("The library changed. Preview cleanup again.");
         var preview = PreviewAssetCleanup(id);
         if (preview.Sha256 != request.Sha256) throw new LibraryPreconditionException("The attachment changed.");
-        // The row goes in the same transaction that checks no note uses it; if removing the file fails, it stays.
-        return Change(tx =>
+        // The row goes first, in the transaction that checks no note uses it, and the file after it, still under the writer
+        // lock so no save can start using it in between. Stopping between the two leaves the file, which the attachments
+        // page still lists, so cleaning it up again finishes the job; the other way round would leave a row nothing shows.
+        Change(tx =>
         {
             EnsureUnused(tx.AllNotes(), id);
-            return (Forget(tx, id, store.RemoveUnreferenced(id, request.Sha256)), NoFiles);
+            return (Forget(tx, id, 0), NoFiles);
         });
+        return store.RemoveUnreferenced(id, request.Sha256);
     });
 
     private static void EnsureUnused(IEnumerable<LibraryNote> notes, Guid id)

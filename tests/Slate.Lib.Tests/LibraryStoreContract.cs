@@ -808,6 +808,10 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
         // The library changed after the preview: preview again.
         store.CreateNote(new("Empty", "Another"));
         Assert.Throws<LibraryPreconditionException>(() => store.CleanupAsset(asset.Id, new(preview.Sha256, preview.LibraryVersion)));
+        // A cleanup that stopped after the row went and before the file did: the attachment is still listed, and
+        // cleaning it up again finishes the job.
+        await db.ExecuteAsync($"delete from assets where id = '{asset.Id}'");
+        Assert.Contains(store.ListAssets(0, true).Results, listed => listed.Metadata.Id == asset.Id);
         preview = store.PreviewAssetCleanup(asset.Id);
         Assert.Equal(png.Length, store.CleanupAsset(asset.Id, new(preview.Sha256, preview.LibraryVersion)).ReclaimedBytes);
         Assert.True(assets.IsRemoved(asset.Id));
