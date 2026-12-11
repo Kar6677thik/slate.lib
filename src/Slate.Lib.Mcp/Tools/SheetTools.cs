@@ -86,11 +86,17 @@ public sealed class SheetTools(CanonicalSlateClient canonical, IntelligenceClien
             var heading = ToolInputs.Text(title ?? Path.GetFileNameWithoutExtension(name.Trim()), nameof(title), 300);
             var grid = Sheet.Parse(csv ?? "");
             var text = description is null ? "" : ToolInputs.Text(description, nameof(description), settings.MaximumMarkdownCharacters, true).Trim() + "\n\n";
-            var markdown = $"---\ntype: sheet\n---\n# {heading}\n\n{text}{SheetBlocks.Render(grid.ToCsv(), header)}\n";
+            var block = SheetBlocks.Render(grid.ToCsv(), header);
+            var markdown = $"---\ntype: sheet\n---\n# {heading}\n\n{text}{block}\n";
             ValidateMarkdown(markdown);
+            // The description may hold sheets of its own, or leave a code block open that would swallow the grid: the
+            // grid made here is found by where it starts, before anything is saved.
+            var start = markdown.Length - block.Length - 1;
+            var index = SheetBlocks.Find(markdown).ToList().FindIndex(found => found.Start == start);
+            if (index < 0) throw new ArgumentException("`description` leaves a code block or HTML comment open, which would hide the sheet. Close it.");
             var note = await canonical.Create(new(ToolInputs.Text(folderPath, nameof(folderPath), 1024, true), ToolInputs.Text(name, nameof(name), 200), heading, InitialMarkdown: markdown), token);
             await intelligence.Notify(new { kind = "upsert", noteId = note.Id }, token);
-            return Result(libraryId, "create_sheet", note, 0);
+            return Result(libraryId, "create_sheet", note, index);
         }, token);
 
     private async Task<McpResult<SheetView>> Edit(Guid libraryId, string operation, Guid noteId, string revision, int index, Action<Sheet> change, CancellationToken token)

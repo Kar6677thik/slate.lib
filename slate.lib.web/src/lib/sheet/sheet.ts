@@ -10,7 +10,19 @@ export type SheetValue =
 
 export const MAX_ROWS = 1000;
 export const MAX_COLUMNS = 100;
-const MAX_DEPTH = 1000;
+// How deep evaluation may go, counting each cell a formula waits on and each operation inside a formula: enough for a
+// chain of 1,000 cells, and a bound on the stack. Sheets.cs matches.
+const MAX_DEPTH = 2500;
+/** The longest formula, as in Excel. */
+export const MAX_FORMULA_LENGTH = 8192;
+// How deeply brackets, functions and signs may nest in one formula.
+const MAX_NESTING = 100;
+// How many range cells one evaluation may visit in all (a full-sheet total is 100,000), and how long text from & or
+// CONCAT may grow, each value and all together: past these the formula reads #ERROR! or #VALUE!. Sheets.cs matches.
+const MAX_WORK = 2_000_000;
+const MAX_TEXT = 32_767;
+const MAX_GENERATED = 8_000_000;
+class WorkLimit extends Error {}
 
 const EMPTY: SheetValue = { kind: "empty" };
 const num = (n: number): SheetValue => (Number.isFinite(n) ? { kind: "number", number: n } : err("#NUM!"));
@@ -272,6 +284,7 @@ function tokenize(text: string): string[] {
 function parseFormula(formula: string): Node {
   let tokens: string[];
   let at = 0;
+  let nesting = 0;
   const peek = () => tokens[at];
   const next = () => {
     if (at >= tokens.length) throw new SyntaxError_();
@@ -318,21 +331,27 @@ function parseFormula(formula: string): Node {
     return left;
   };
   // Negation binds tighter than ^, as in Excel: -2^2 is 4.
+  // Every bracket, function and sign nests through here, so this is where nesting is counted.
   const prefix = (): Node => {
-    if (peek() === "-") {
-      next();
-      return { t: "unary", op: "-", operand: prefix() };
+    if (++nesting > MAX_NESTING) throw new SyntaxError_();
+    try {
+      if (peek() === "-") {
+        next();
+        return { t: "unary", op: "-", operand: prefix() };
+      }
+      if (peek() === "+") {
+        next();
+        return prefix();
+      }
+      let node = primary();
+      while (peek() === "%") {
+        next();
+        node = { t: "unary", op: "%", operand: node };
+      }
+      return node;
+    } finally {
+      nesting--;
     }
-    if (peek() === "+") {
-      next();
-      return prefix();
-    }
-    let node = primary();
-    while (peek() === "%") {
-      next();
-      node = { t: "unary", op: "%", operand: node };
-    }
-    return node;
   };
   const primary = (): Node => {
     const token = next();
@@ -386,6 +405,7 @@ function parseFormula(formula: string): Node {
     return { t: "const", value: err("#NAME?") };
   };
   try {
+    if (formula.length + 1 > MAX_FORMULA_LENGTH) throw new SyntaxError_();
     tokens = tokenize(formula);
     const node = comparison();
     if (at !== tokens.length) throw new SyntaxError_();
@@ -503,7 +523,17 @@ class Evaluator {
   private done = new Map<number, SheetValue>();
   private visiting = new Set<number>();
   private parsed = new Map<string, Node>();
+  private work = 0;
+  private generated = 0;
   constructor(private sheet: Sheet) {}
+
+  // Text made by joining, within the limits on each value and on all of them.
+  private joined(parts: string[]): SheetValue {
+    const length = parts.reduce((total, part) => total + part.length, 0);
+    if (length > MAX_TEXT || this.generated + length > MAX_GENERATED) return err("#VALUE!");
+    this.generated += length;
+    return txt(parts.join(""));
+  }
 
   cell(row: number, column: number, depth: number): SheetValue {
     if (row < 0 || row >= MAX_ROWS || column < 0 || column >= MAX_COLUMNS) return err("#REF!");
@@ -520,6 +550,10 @@ class Evaluator {
       let node = this.parsed.get(input);
       if (!node) this.parsed.set(input, (node = parseFormula(input.slice(1))));
       value = this.eval(node, depth + 1);
+    } catch (error) {
+      // The evaluation's range budget ran out inside this formula.
+      if (!(error instanceof WorkLimit)) throw error;
+      value = err("#ERROR!");
     } finally {
       this.visiting.delete(key);
     }
@@ -528,6 +562,7 @@ class Evaluator {
   }
 
   private eval(node: Node, depth: number): SheetValue {
+    if (depth > MAX_DEPTH) return err("#ERROR!");
     switch (node.t) {
       case "const":
         return node.value;
@@ -536,14 +571,14 @@ class Evaluator {
       case "range":
         return node.rows === 1 && node.columns === 1 ? this.cell(node.top, node.left, depth) : err("#VALUE!");
       case "unary": {
-        const v = asNumber(this.eval(node.operand, depth));
+        const v = asNumber(this.eval(node.operand, depth + 1));
         if (isError(v)) return v;
         return node.op === "-" ? num(-n(v)) : num(n(v) / 100);
       }
       case "binary":
-        return this.binary(node.op, node.left, node.right, depth);
+        return this.binary(node.op, node.left, node.right, depth + 1);
       case "call":
-        return this.call(node.name, node.args, depth);
+        return this.call(node.name, node.args, depth + 1);
     }
   }
 
@@ -552,7 +587,7 @@ class Evaluator {
     const right = this.eval(r, depth);
     if (isError(left)) return left;
     if (isError(right)) return right;
-    if (op === "&") return txt(display(left) + display(right));
+    if (op === "&") return this.joined([display(left), display(right)]);
     if (["=", "<>", "<", ">", "<=", ">="].includes(op)) {
       const order = compare(left, right);
       return bool(
@@ -582,6 +617,8 @@ class Evaluator {
   // Every value an argument stands for: each cell of a range (flagged), or the argument's own value.
   private *values(node: Node, depth: number): Generator<[SheetValue, boolean]> {
     if (node.t === "range") {
+      this.work += node.rows * node.columns;
+      if (this.work > MAX_WORK) throw new WorkLimit();
       for (let r = node.top; r < node.top + node.rows; r++)
         for (let c = node.left; c < node.left + node.columns; c++) yield [this.cell(r, c, depth), true];
     } else if (node.t === "ref") yield [this.cell(node.row, node.column, depth), true];
@@ -700,13 +737,17 @@ class Evaluator {
       }
       case "CONCAT":
       case "CONCATENATE": {
-        let text = "";
+        const parts: string[] = [];
+        let length = 0;
         for (const a of args)
           for (const [value] of this.values(a, depth)) {
             if (isError(value)) return value;
-            text += display(value);
+            const part = display(value);
+            length += part.length;
+            if (length > MAX_TEXT) return err("#VALUE!");
+            parts.push(part);
           }
-        return txt(text);
+        return this.joined(parts);
       }
       case "LEN":
       case "UPPER":
@@ -742,21 +783,20 @@ class Evaluator {
         if (args[0].t !== "range" && args[0].t !== "ref") return err("#VALUE!");
         const criterion = arg(1);
         if (isError(criterion)) return criterion;
+        const target = args.length === 3 ? args[2] : args[0];
+        if (target.t !== "range" && target.t !== "ref") return err("#VALUE!");
         const tested = [...this.values(args[0], depth)].map(([v]) => v);
-        let summed = tested;
-        if (args.length === 3) {
-          const target = args[2];
-          if (target.t !== "range" && target.t !== "ref") return err("#VALUE!");
-          const [top, left] = target.t === "range" ? [target.top, target.left] : [target.row, target.column];
-          const [rows, columns] = args[0].t === "range" ? [args[0].rows, args[0].columns] : [1, 1];
-          summed = [...this.values({ t: "range", top, left, rows, columns }, depth)].map(([v]) => v);
-        }
+        // The sum range takes the tested range's shape from its own top-left cell, and only the cells whose tested
+        // value matches are worked out, as in Excel.
+        const [top, left] = target.t === "range" ? [target.top, target.left] : [target.row, target.column];
+        const columns = args[0].t === "range" ? args[0].columns : 1;
         let total = 0;
         let sum = 0;
         tested.forEach((value, i) => {
           if (!matches(value, criterion)) return;
           total++;
-          const s = summed[i];
+          if (name === "COUNTIF") return;
+          const s = this.cell(top + Math.floor(i / columns), left + (i % columns), depth);
           if (s.kind === "number") sum += s.number;
         });
         return num(name === "COUNTIF" ? total : sum);

@@ -117,6 +117,34 @@ public sealed class SheetTests
     }
 
     [Fact]
+    public void OnlySheetBlocksTheWebShowsAreFound()
+    {
+        // The web app shows a sheet only for a fence at the start of its line and outside an HTML comment, so MCP's
+        // block numbers match what the owner sees.
+        var markdown = "# T\n\n- item\n\n   ```sheet\n   1\n   ```\n\n<!--\n```sheet\n2\n```\n-->\n\n<!-- one line -->\n\n```sheet\n3\n```\n";
+        var blocks = SheetBlocks.Find(markdown);
+        Assert.Single(blocks);
+        Assert.Equal("3", blocks[0].Csv);
+    }
+
+    [Fact]
+    public void OneFormulaIsBoundedTheSameWayAsTheWebsEvaluator()
+    {
+        static string Value(string formula)
+        {
+            var sheet = new Sheet();
+            sheet.Set(0, 0, formula);
+            return sheet.Evaluate()[0][0].Display;
+        }
+        Assert.Equal("1", Value("=" + new string('(', 99) + "1" + new string(')', 99)));
+        Assert.Equal("#ERROR!", Value("=" + new string('(', 100) + "1" + new string(')', 100)));
+        Assert.Equal("#ERROR!", Value("=" + new string('(', 200000) + "1" + new string(')', 200000)));
+        Assert.Equal("1001", Value("=" + string.Concat(Enumerable.Repeat("1+", 1000)) + "1"));
+        Assert.Equal("#ERROR!", Value("=" + string.Concat(Enumerable.Repeat("1+", 4000)) + "1"));
+        Assert.Equal("#ERROR!", Value("=" + string.Concat(Enumerable.Repeat("1+", 5000)) + "1"));
+    }
+
+    [Fact]
     public void TheGridIsBounded()
     {
         var sheet = new Sheet();

@@ -507,7 +507,8 @@ export class SlateApi {
     for (const file of files) assets.push(await this.upload(file));
     const safeTitle = title.trim().replace(/[\r\n]+/g, " ");
     const fileName = name.trim().toLowerCase().endsWith(".md") ? name.trim() : `${name.trim()}.md`;
-    const path = folderPath.trim() ? `${folderPath.trim().replace(/\/+$/, "")}/${fileName}` : fileName;
+    const folder = folderPath.trim().replace(/^\/+|\/+$/g, "");
+    const path = folder ? `${folder}/${fileName}` : fileName;
     const type = assets.every((asset) => asset.inlineImage) ? "image" : "file";
     const initialMarkdown = ["---", `type: ${type}`, "---", "", `# ${safeTitle}`, "", ...assets.flatMap((asset) => [assetMarkdown(path, asset), ""])].join("\n");
     return this.create(folderPath, name, { title: safeTitle, initialMarkdown });

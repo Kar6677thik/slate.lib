@@ -69,7 +69,8 @@ public sealed class FileTools(CanonicalSlateClient canonical, IntelligenceClient
     {
         filename = ToolInputs.Text(filename, nameof(filename), 255).Trim();
         if (filename.Length == 0 || filename.IndexOfAny(['/', '\\']) >= 0) throw new ArgumentException("`filename` must be a file name like report.pdf, without folders.");
-        if (contentBase64.Length > (MaxBytes + 2) / 3 * 4 + 16) throw new ArgumentException("The file is larger than 8 MB.");
+        // Room for line breaks too: the exact size is checked once decoded.
+        if (contentBase64.Length > (MaxBytes + 2) / 3 * 4 * 11 / 10 + 16) throw new ArgumentException("The file is larger than 8 MB.");
         byte[] bytes;
         try { bytes = Convert.FromBase64String(contentBase64.Trim()); }
         catch (FormatException) { throw new ArgumentException("`contentBase64` isn't valid base64."); }

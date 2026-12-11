@@ -43,7 +43,19 @@ public sealed class Sheet
 {
     public const int MaxRows = 1000;
     public const int MaxColumns = 100;
-    private const int MaxDepth = 1000;
+    // How deep evaluation may go, counting each cell a formula waits on and each operation inside a formula: enough for
+    // a chain of 1,000 cells, and a bound on the stack either evaluator needs. The web's evaluator (sheet.ts) matches.
+    private const int MaxDepth = 2500;
+    /// <summary>The longest formula, as in Excel.</summary>
+    public const int MaxFormulaLength = 8192;
+    // How deeply brackets, functions and signs may nest in one formula.
+    private const int MaxNesting = 100;
+    // How many range cells one evaluation may visit in all (a full-sheet total is 100,000), and how long text from & or
+    // CONCAT may grow, each value and all together: past these the formula reads #ERROR! or #VALUE!. sheet.ts matches.
+    private const long MaxWork = 2_000_000;
+    private const int MaxText = 32_767;
+    private const long MaxGenerated = 8_000_000;
+    private sealed class WorkLimitException : Exception;
     private readonly List<List<string>> rows = [];
 
     public int RowCount => rows.Count;
@@ -228,6 +240,17 @@ public sealed class Sheet
         private readonly Dictionary<(int, int), SheetValue> done = [];
         private readonly HashSet<(int, int)> visiting = [];
         private readonly Dictionary<string, Node> parsed = new(StringComparer.Ordinal);
+        private long work;
+        private long generated;
+
+        // Text made by joining, within the limits on each value and on all of them.
+        private SheetValue Joined(IReadOnlyList<string> parts)
+        {
+            var length = parts.Sum(part => (long)part.Length);
+            if (length > MaxText || generated + length > MaxGenerated) return SheetValue.Error("#VALUE!");
+            generated += length;
+            return SheetValue.Of(string.Concat(parts));
+        }
 
         public SheetValue Cell(int row, int column, int depth)
         {
@@ -243,20 +266,22 @@ public sealed class Sheet
                 if (!parsed.TryGetValue(input, out var node)) parsed[input] = node = Parser.Parse(input[1..]);
                 value = Eval(node, depth + 1);
             }
+            // The evaluation's range budget ran out inside this formula.
+            catch (WorkLimitException) { value = SheetValue.Error("#ERROR!"); }
             finally { visiting.Remove((row, column)); }
             // A cell caught in a cycle reads as #CIRC! everywhere; anything else is remembered.
             done[(row, column)] = value;
             return value;
         }
 
-        private SheetValue Eval(Node node, int depth) => node switch
+        private SheetValue Eval(Node node, int depth) => depth > MaxDepth ? SheetValue.Error("#ERROR!") : node switch
         {
             Constant constant => constant.Value,
             Reference reference => Cell(reference.Row, reference.Column, depth),
             RangeNode range => range.Rows == 1 && range.Columns == 1 ? Cell(range.Top, range.Left, depth) : SheetValue.Error("#VALUE!"),
-            Unary unary => UnaryOp(unary, depth),
-            Binary binary => BinaryOp(binary, depth),
-            Call call => Function(call, depth),
+            Unary unary => UnaryOp(unary, depth + 1),
+            Binary binary => BinaryOp(binary, depth + 1),
+            Call call => Function(call, depth + 1),
             _ => SheetValue.Error("#ERROR!"),
         };
 
@@ -273,7 +298,7 @@ public sealed class Sheet
             var right = Eval(binary.Right, depth);
             if (left.IsError) return left;
             if (right.IsError) return right;
-            if (binary.Op == "&") return SheetValue.Of(Text(left) + Text(right));
+            if (binary.Op == "&") return Joined([Text(left), Text(right)]);
             if (binary.Op is "=" or "<>" or "<" or ">" or "<=" or ">=")
             {
                 var order = Compare(left, right);
@@ -299,6 +324,8 @@ public sealed class Sheet
         {
             if (node is RangeNode range)
             {
+                work += (long)range.Rows * range.Columns;
+                if (work > MaxWork) throw new WorkLimitException();
                 for (var r = range.Top; r < range.Top + range.Rows; r++)
                     for (var c = range.Left; c < range.Left + range.Columns; c++)
                         yield return (Cell(r, c, depth), true);
@@ -406,14 +433,18 @@ public sealed class Sheet
                 }
                 case "CONCAT": case "CONCATENATE":
                 {
-                    var text = new StringBuilder();
+                    var parts = new List<string>();
+                    var length = 0L;
                     foreach (var arg in args)
                         foreach (var (value, _) in Values(arg, depth))
                         {
                             if (value.IsError) return value;
-                            text.Append(Text(value));
+                            var part = Text(value);
+                            length += part.Length;
+                            if (length > MaxText) return SheetValue.Error("#VALUE!");
+                            parts.Add(part);
                         }
-                    return SheetValue.Of(text.ToString());
+                    return Joined(parts);
                 }
                 case "LEN": case "UPPER": case "LOWER": case "TRIM":
                 {
@@ -447,35 +478,28 @@ public sealed class Sheet
                     if (args[0] is not (RangeNode or Reference)) return SheetValue.Error("#VALUE!");
                     var criterion = Arg(1);
                     if (criterion.IsError) return criterion;
+                    var target = args.Count == 3 ? args[2] : args[0];
+                    if (target is not (RangeNode or Reference)) return SheetValue.Error("#VALUE!");
                     var tested = Values(args[0], depth).Select(v => v.Value).ToList();
-                    List<SheetValue> summed;
-                    if (args.Count == 3)
-                    {
-                        if (args[2] is not (RangeNode or Reference)) return SheetValue.Error("#VALUE!");
-                        summed = Values(Resize(args[2], args[0]), depth).Select(v => v.Value).ToList();
-                    }
-                    else summed = tested;
+                    // The sum range takes the tested range's shape from its own top-left cell, and only the cells whose
+                    // tested value matches are worked out, as in Excel.
+                    var (top, left) = target switch { RangeNode r => (r.Top, r.Left), Reference x => (x.Row, x.Column), _ => (0, 0) };
+                    var columns = args[0] is RangeNode shape ? shape.Columns : 1;
                     var count = 0;
                     var sum = 0.0;
                     for (var i = 0; i < tested.Count; i++)
                     {
                         if (!Matches(tested[i], criterion)) continue;
                         count++;
-                        if (summed[i].Kind == SheetValueKind.Number) sum += summed[i].Number;
+                        if (call.Name == "COUNTIF") continue;
+                        var summed = Cell(top + i / columns, left + i % columns, depth);
+                        if (summed.Kind == SheetValueKind.Number) sum += summed.Number;
                     }
                     return call.Name == "COUNTIF" ? SheetValue.Of(count) : SheetValue.Of(sum);
                 }
                 default:
                     return SheetValue.Error("#NAME?");
             }
-        }
-
-        // SUMIF's sum range takes the shape of the tested range, from its own top-left cell.
-        private static Node Resize(Node node, Node shape)
-        {
-            var (top, left) = node switch { RangeNode r => (r.Top, r.Left), Reference x => (x.Row, x.Column), _ => (0, 0) };
-            var (rows, columns) = shape switch { RangeNode s => (s.Rows, s.Columns), _ => (1, 1) };
-            return new RangeNode(top, left, rows, columns);
         }
 
         private static double Median(List<double> numbers)
@@ -566,6 +590,7 @@ public sealed class Sheet
     {
         private readonly List<string> tokens;
         private int at;
+        private int nesting;
 
         private Parser(List<string> tokens) => this.tokens = tokens;
 
@@ -573,6 +598,7 @@ public sealed class Sheet
         {
             try
             {
+                if (formula.Length + 1 > MaxFormulaLength) throw new SyntaxError();
                 var parser = new Parser(Tokenize(formula));
                 var node = parser.Comparison();
                 if (parser.at != parser.tokens.Count) throw new SyntaxError();
@@ -672,13 +698,19 @@ public sealed class Sheet
         }
 
         // Negation binds tighter than ^, as in Excel: -2^2 is 4.
+        // Every bracket, function and sign nests through here, so this is where nesting is counted.
         private Node Prefix()
         {
-            if (Peek == "-") { Next(); return new Unary('-', Prefix()); }
-            if (Peek == "+") { Next(); return Prefix(); }
-            var node = Primary();
-            while (Peek == "%") { Next(); node = new Unary('%', node); }
-            return node;
+            if (++nesting > MaxNesting) throw new SyntaxError();
+            try
+            {
+                if (Peek == "-") { Next(); return new Unary('-', Prefix()); }
+                if (Peek == "+") { Next(); return Prefix(); }
+                var node = Primary();
+                while (Peek == "%") { Next(); node = new Unary('%', node); }
+                return node;
+            }
+            finally { nesting--; }
         }
 
         private Node Primary()
@@ -743,13 +775,22 @@ public static class SheetBlocks
         while (i < lines.Count)
         {
             var (start, text, _) = lines[i];
+            // An HTML comment hides what's in it, fences included, up to the line that closes it.
+            if (Regex.IsMatch(text, @"^ {0,3}<!--"))
+            {
+                while (i < lines.Count && !lines[i].Text.Contains("-->", StringComparison.Ordinal)) i++;
+                i++;
+                continue;
+            }
             var fence = Regex.Match(text, @"^ {0,3}(`{3,}|~{3,})(.*)$");
             if (!fence.Success || (fence.Groups[1].Value[0] == '`' && fence.Groups[2].Value.Contains('`'))) { i++; continue; }
             var marker = fence.Groups[1].Value;
             var opening = Opening.Match(text);
             var close = i + 1;
             while (close < lines.Count && !IsClosing(lines[close].Text, marker)) close++;
-            if (opening.Success)
+            // Only a fence at the start of its line is a sheet, as the web app reads it: one indented (in a list, say) is
+            // skipped over like any other code block.
+            if (opening.Success && text[0] is '`' or '~')
             {
                 var contentStart = i + 1 < lines.Count ? lines[i + 1].Start : markdown.Length;
                 var contentEnd = close < lines.Count ? lines[close].Start : markdown.Length;

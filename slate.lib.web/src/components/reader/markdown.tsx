@@ -30,7 +30,8 @@ export type MarkdownProps = {
   /** Called with the source offset of a task list item whose checkbox the reader clicked. */
   onToggleTask?: (offset: number) => void;
   /** Called to replace the source from `start` to `end` (a block the reader edited, such as a sheet) with `text`. */
-  onEditBlock?: (start: number, end: number, text: string) => void;
+  /** Replaces a block of the source; false when the note can't take the change yet (a save is under way). */
+  onEditBlock?: (start: number, end: number, text: string) => boolean;
   /**
    * A public share link's view of the note. The note then renders on its own: embedded files load through the link
    * (at `assets/{id}` under `base`) instead of the owner's session, and links to other notes become plain text unless

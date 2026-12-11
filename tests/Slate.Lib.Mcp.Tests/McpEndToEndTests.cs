@@ -177,6 +177,17 @@ public sealed class McpEndToEndTests
         Assert.Equal("Travel", after["A5"].GetProperty("value").GetString());
         Assert.Equal("1500", after["B4"].GetProperty("value").GetString());
 
+        // A description with a sheet of its own: the grid made from csv is the one returned, by its own index.
+        var described = await Call(client, "create_sheet", new { folderPath = "", name = "Described", csv = "1\n2", header = false, description = "An example:\n\n```sheet\nx\n```" });
+        Assert.True(described.GetProperty("success").GetBoolean(), described.GetRawText());
+        Assert.Equal(1, described.GetProperty("data").GetProperty("sheet").GetInt32());
+        Assert.Equal("1\n2", described.GetProperty("data").GetProperty("csv").GetString());
+        // One that leaves a code block open would hide the grid, so nothing is created.
+        var hidden = await Call(client, "create_sheet", new { folderPath = "", name = "Hidden", csv = "1", description = "```js\nlet x;" });
+        Assert.False(hidden.GetProperty("success").GetBoolean());
+        var missing = await Call(client, "create_sheet", new { folderPath = "", name = "Hidden", csv = "1" });
+        Assert.True(missing.GetProperty("success").GetBoolean(), missing.GetRawText());
+
         var plain = await Call(client, "create_note", new { folderPath = "", name = "Plain.md", title = "Plain" });
         var none = await Call(client, "read_sheet", new { noteId = plain.GetProperty("data").GetProperty("id").GetGuid() });
         Assert.False(none.GetProperty("success").GetBoolean());

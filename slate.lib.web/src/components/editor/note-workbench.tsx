@@ -134,6 +134,8 @@ export function NoteWorkbench({ note }: { note: Note }) {
   const comments = useNoteComments(note.id);
   const [commentDrawer, setCommentDrawer] = useState<DrawerState>(null);
   const readerRoot = useRef<HTMLDivElement>(null);
+  // The last text this tab wrote as a draft: a draft that holds it is this tab's own edit, not one to recover.
+  const written = useRef<string | null>(null);
   const passageThreads =
     comments.query.data?.threads.filter((thread) => thread.anchor.kind === "text" && !thread.hidden) ?? [];
   const waitingCount =
@@ -196,11 +198,13 @@ export function NoteWorkbench({ note }: { note: Note }) {
   useEffect(() => {
     if (incoming.current === note) return;
     incoming.current = note;
-    if (!dirty && !saving && !recovery) {
+    // The note just saved comes back here too. Taking it again would undo an edit made in the same render (a sheet
+    // offering the edit it held during the save), so only a note that differs from the base is taken.
+    if (!dirty && !saving && !recovery && (note.revision !== base.revision || note.markdown !== base.markdown)) {
       setBase(note);
       setSource(note.markdown);
     }
-  }, [note, dirty, saving, recovery]);
+  }, [note, base, dirty, saving, recovery]);
   useEffect(() => {
     recordRecent(w.scope, { id: note.id, path: note.path, title: note.title });
   }, [w.scope, note.id, note.path, note.title]);
@@ -210,7 +214,7 @@ export function NoteWorkbench({ note }: { note: Note }) {
       .get(key)
       .then((d) => {
         if (live) {
-          if (d && d.source !== note.markdown) setRecovery(d);
+          if (d && d.source !== note.markdown && d.source !== written.current) setRecovery(d);
           setChecked(true);
         }
       })
@@ -229,6 +233,7 @@ export function NoteWorkbench({ note }: { note: Note }) {
   }, [base, dirty, note.path, note.title, update]);
   const change = useCallback(
     (value: string) => {
+      written.current = value;
       setSource(value);
       void drafts
         .put({
@@ -425,13 +430,16 @@ export function NoteWorkbench({ note }: { note: Note }) {
     if (clean) setPendingQuickSave(true);
   };
   // A sheet edited in the reader replaces its block, and saves like a ticked task.
+  // False while the note can't take it (a save under way, say): the grid keeps the edit and offers it again.
+  // An upload under way writes its link into the text it started from, so an edit waits for it too.
   const editBlock = (start: number, end: number, text: string) => {
-    if (preview !== source || saving || !checked || recovery) return;
+    if (preview !== source || saving || uploading || !checked || recovery) return false;
     const next = source.slice(0, start) + text + source.slice(end);
-    if (next === source) return;
+    if (next === source) return true;
     const clean = !dirty;
     change(next);
     if (clean) setPendingQuickSave(true);
+    return true;
   };
   const words = source.trim().split(/\s+/).filter(Boolean).length;
   const folders = note.path.split("/").slice(0, -1);

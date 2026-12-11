@@ -56,6 +56,20 @@ describe("sheet formulas", () => {
     expect(sheetInfo("sheets")).toBeNull();
   });
 
+  it("bounds how deep one formula goes, the same way Sheets.cs does", () => {
+    const value = (formula: string) => {
+      const sheet = new Sheet();
+      sheet.set(0, 0, formula);
+      return display(sheet.evaluate()[0][0]);
+    };
+    expect(value("=" + "(".repeat(99) + "1" + ")".repeat(99))).toBe("1");
+    expect(value("=" + "(".repeat(100) + "1" + ")".repeat(100))).toBe("#ERROR!");
+    expect(value("=" + "(".repeat(200000) + "1" + ")".repeat(200000))).toBe("#ERROR!");
+    expect(value("=" + "1+".repeat(1000) + "1")).toBe("1001");
+    expect(value("=" + "1+".repeat(4000) + "1")).toBe("#ERROR!");
+    expect(value("=" + "1+".repeat(5000) + "1")).toBe("#ERROR!");
+  });
+
   it("evaluates a long chain without overflowing", () => {
     const sheet = new Sheet();
     for (let r = 0; r < MAX_ROWS; r++) sheet.set(r, 0, r === MAX_ROWS - 1 ? "1" : `=A${r + 2}+1`);

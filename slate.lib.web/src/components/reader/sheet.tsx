@@ -9,8 +9,11 @@ type Props = {
   csv: string;
   /** The first row names the columns (a table). */
   header: boolean;
-  /** Saves the sheet's new CSV; without it the grid is read-only. */
-  onChange?: (csv: string) => void;
+  /**
+   * Saves the sheet's new CSV; without it the grid is read-only. False when the note can't take it yet: the grid then
+   * keeps showing the edit, marked as not saved, and offers it again each time it renders.
+   */
+  onChange?: (csv: string) => boolean;
   title?: string;
 };
 
@@ -24,14 +27,28 @@ const tone = (value: SheetValue) =>
  * the arrow keys, and Enter, F2 or typing edits it in the formula bar; Enter or Tab saves, Escape cancels.
  */
 export default function SheetGrid({ csv, header, onChange, title }: Props) {
+  // An edit the note couldn't take yet; shown in place of the saved sheet until it's taken.
+  const [unsaved, setUnsaved] = useState<string | null>(null);
+  const shown = unsaved ?? csv;
   const sheet = useMemo(() => {
     try {
-      return Sheet.parse(csv);
+      return Sheet.parse(shown);
     } catch {
       return null;
     }
-  }, [csv]);
-  const values = useMemo(() => sheet?.evaluate() ?? [], [sheet]);
+  }, [shown]);
+  // Evaluation is bounded, but a sheet that still can't be worked out is reported rather than taking the page down.
+  const values = useMemo(() => {
+    try {
+      return sheet?.evaluate() ?? [];
+    } catch {
+      return null;
+    }
+  }, [sheet]);
+  useEffect(() => {
+    if (unsaved !== null && onChange?.(unsaved)) setUnsaved(null);
+  }, [unsaved, onChange]);
+  const save = (next: string) => setUnsaved(onChange?.(next) ? null : next);
   const [selected, setSelected] = useState<At | null>(null);
   const [draft, setDraft] = useState<string | null>(null);
   const [extra, setExtra] = useState({ rows: 0, columns: 0 });
@@ -47,7 +64,13 @@ export default function SheetGrid({ csv, header, onChange, title }: Props) {
     if (draft !== null) editor.current?.focus();
   }, [draft]);
 
-  if (!sheet)
+  if (sheet && !values)
+    return (
+      <div className="sheet-block sheet-invalid" role="note">
+        This sheet&apos;s formulas couldn&apos;t be worked out.
+      </div>
+    );
+  if (!sheet || !values)
     return (
       <div className="sheet-block sheet-invalid" role="note">
         This sheet is too large to show ({MAX_ROWS.toLocaleString()} rows and {MAX_COLUMNS} columns at most).
@@ -69,7 +92,7 @@ export default function SheetGrid({ csv, header, onChange, title }: Props) {
     if (draft !== input(selected)) {
       const copy = sheet!.clone();
       copy.set(selected.row, selected.column, draft);
-      onChange(copy.toCsv());
+      save(copy.toCsv());
     }
     setDraft(null);
     if (next) focusCell(next);
@@ -96,7 +119,7 @@ export default function SheetGrid({ csv, header, onChange, title }: Props) {
       if (input(at) !== "") {
         const copy = sheet!.clone();
         copy.set(at.row, at.column, "");
-        onChange!(copy.toCsv());
+        save(copy.toCsv());
       }
     } else if (editable && event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
       event.preventDefault();
@@ -152,6 +175,11 @@ export default function SheetGrid({ csv, header, onChange, title }: Props) {
     <div className="sheet-block">
       <div className="sheet-bar">
         <span className="sheet-address">{selected ? address(selected.row, selected.column) : header ? "Table" : "Sheet"}</span>
+        {unsaved !== null && (
+          <span className="sheet-unsaved" role="status">
+            Not saved yet
+          </span>
+        )}
         {draft !== null ? (
           <input
             ref={editor}
