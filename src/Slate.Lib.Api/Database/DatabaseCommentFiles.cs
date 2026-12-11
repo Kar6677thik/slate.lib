@@ -145,6 +145,13 @@ public sealed class DatabaseCommentFiles(NpgsqlDataSource source, CommentFiles f
     /// </summary>
     public ExportCheck VerifyFiles()
     {
+        // Held for the whole check, so a change saved meanwhile (and a write-through that fails) can't slip between
+        // finding which notes to check and checking them, leaving a run that reports clean without having looked.
+        lock (writing) return VerifyFilesLocked();
+    }
+
+    private ExportCheck VerifyFilesLocked()
+    {
         int checkedCount = 0, rewritten = 0, failed = 0;
         var extra = new List<string>();
         var ids = NoteIds().ToHashSet();

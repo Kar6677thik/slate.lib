@@ -119,9 +119,15 @@ builder.Services.AddSingleton(provider => new AssetDerivatives(provider.GetRequi
 builder.Services.AddSingleton(Microsoft.Extensions.Options.Options.Create(gitOptions));
 builder.Services.AddSingleton<GitSyncService>();
 builder.Services.AddSingleton<LibraryStore>();
-builder.Services.AddSingleton<ILibraryStore>(provider => provider.GetRequiredService<LibraryStore>());
+// Which store serves the library (step 9 of docs/STORAGE.md): Library:Store is files (the default) or database. Decided
+// once, when the library is first needed at startup; switching either way checks first and may refuse (see LibraryCutover).
+builder.Services.AddSingleton(provider => Slate.Lib.Api.Database.LibraryCutover.Decide(builder.Configuration["Library:Store"],
+    provider.GetRequiredService<Slate.Lib.Api.Database.SlateDatabase>(), provider.GetRequiredService<LibraryPaths>(), provider.GetRequiredService<LibraryStore>(),
+    provider.GetRequiredService<AssetStore>(), provider.GetRequiredService<GitSyncService>(), provider.GetRequiredService<ILoggerFactory>().CreateLogger("Slate.Lib.Api.LibraryCutover")));
+builder.Services.AddSingleton<ILibraryStore>(provider => provider.GetRequiredService<Slate.Lib.Api.Database.LibraryServing>().Library);
 builder.Services.AddSingleton(_ => new NotificationStore(Path.Combine(stateRoot, "notifications.json")));
-builder.Services.AddSingleton(provider => new NoteCommentStore(provider.GetRequiredService<LibraryPaths>(), provider.GetRequiredService<ILibraryStore>(), provider.GetRequiredService<GitSyncService>()));
+builder.Services.AddSingleton(provider => new NoteCommentStore(provider.GetRequiredService<LibraryPaths>(), provider.GetRequiredService<ILibraryStore>(), provider.GetRequiredService<GitSyncService>(),
+    provider.GetRequiredService<Slate.Lib.Api.Database.LibraryServing>().DatabaseComments));
 builder.Services.AddSingleton(tokens);
 builder.Services.AddSingleton(_ => new NoteShareStore(Path.Combine(stateRoot, "shares.json")));
 // The port of the share listener: unauthenticated, read-only, and serving share routes only. Unset: no share links open.
@@ -136,10 +142,14 @@ builder.Services.AddSingleton(_ => new Slate.Lib.Api.Database.SlateDatabase(buil
 builder.Services.AddHostedService<Slate.Lib.Api.Database.DatabaseStartupService>();
 // Phase 2 of docs/STORAGE.md: keep a checked copy of the library in the database. Database:Mirror=false turns it off.
 var mirrorEnabled = !string.Equals(builder.Configuration["Database:Mirror"], "false", StringComparison.OrdinalIgnoreCase);
+// The copy runs while the files serve; once the database serves, the export check keeps the files up to date instead.
 builder.Services.AddSingleton(provider => new Slate.Lib.Api.Database.LibraryMirrorService(
-    provider.GetRequiredService<Slate.Lib.Api.Database.SlateDatabase>(), provider.GetRequiredService<ILibraryStore>(), provider.GetRequiredService<AssetStore>(),
-    mirrorEnabled, provider.GetRequiredService<ILogger<Slate.Lib.Api.Database.LibraryMirrorService>>(), provider.GetRequiredService<LibraryPaths>()));
+    provider.GetRequiredService<Slate.Lib.Api.Database.SlateDatabase>(), provider.GetRequiredService<LibraryStore>(), provider.GetRequiredService<AssetStore>(),
+    mirrorEnabled && !provider.GetRequiredService<Slate.Lib.Api.Database.LibraryServing>().ServesDatabase,
+    provider.GetRequiredService<ILogger<Slate.Lib.Api.Database.LibraryMirrorService>>(), provider.GetRequiredService<LibraryPaths>()));
 builder.Services.AddHostedService(provider => provider.GetRequiredService<Slate.Lib.Api.Database.LibraryMirrorService>());
+builder.Services.AddSingleton<Slate.Lib.Api.Database.ExportCheckService>();
+builder.Services.AddHostedService(provider => provider.GetRequiredService<Slate.Lib.Api.Database.ExportCheckService>());
 builder.Services.Configure<ForwardedHeadersOptions>(options =>
 {
     options.ForwardedHeaders = ForwardedHeaders.XForwardedProto;
@@ -228,8 +238,8 @@ app.MapGet("/health/ready", (OperationalHealth health) =>
     var ready = health.Readiness();
     return ready.Ready ? Results.Ok(new { status = ready.State }) : Results.Json(new { status = "NotReady", detail = ready.State }, statusCode: 503);
 });
-app.MapGet("/v1/database", (Slate.Lib.Api.Database.SlateDatabase database, Slate.Lib.Api.Database.LibraryMirrorService mirror) =>
-    Results.Ok(database.Status with { Mirror = mirror.Status }));
+app.MapGet("/v1/database", (Slate.Lib.Api.Database.SlateDatabase database, Slate.Lib.Api.Database.LibraryMirrorService mirror, Slate.Lib.Api.Database.ExportCheckService exports) =>
+    Results.Ok(database.Status with { Mirror = mirror.Status, Store = exports.Status }));
 // Copies the library and checks the copy now, rather than at the next change.
 app.MapPost("/v1/database/mirror", async (Slate.Lib.Api.Database.SlateDatabase database, Slate.Lib.Api.Database.LibraryMirrorService mirror, CancellationToken cancellationToken) =>
     !mirror.Enabled || database.Status.State != "Ready"

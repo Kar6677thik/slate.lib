@@ -1,0 +1,181 @@
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Slate.Lib.Api;
+using Slate.Lib.Api.Database;
+using Slate.Lib.Core;
+using Xunit;
+
+namespace Slate.Lib.Tests;
+
+/// <summary>
+/// Switching the library to the database and back (step 9 of docs/STORAGE.md). The database tests need
+/// SLATE_TEST_POSTGRES, like <see cref="DatabaseTests"/>; the name keeps them in CI's database job.
+/// </summary>
+public sealed class CutoverStoreContractTests : IDisposable
+{
+    private readonly List<TestDatabase> databases = [];
+    private readonly List<SlateDatabase> connections = [];
+
+    public void Dispose()
+    {
+        foreach (var connection in connections) connection.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        foreach (var db in databases) db.DisposeAsync().AsTask().GetAwaiter().GetResult();
+    }
+
+    private sealed record Setup(TestLibrary Fixture, LibraryPaths Paths, TestDatabase Db, SlateDatabase Database, AssetStore Assets);
+
+    private Setup Start(TestLibrary fixture)
+    {
+        var db = TestDatabase.CreateAsync().GetAwaiter().GetResult();
+        databases.Add(db);
+        var database = new SlateDatabase(db.ConnectionString);
+        connections.Add(database);
+        var assets = new AssetStore(Options.Create(new AssetOptions { RootPath = Path.Combine(fixture.DerivedRoot, "assets") }));
+        return new(fixture, new LibraryPaths(fixture.Root), db, database, assets);
+    }
+
+    // A fresh start of the API: a new file store over the library as it is on disk, and the decision.
+    private static LibraryServing Boot(Setup setup, string wanted) =>
+        LibraryCutover.Decide(wanted, setup.Database, setup.Paths, new LibraryStore(setup.Paths, null, null, null, setup.Assets), setup.Assets, null,
+            NullLogger.Instance, TimeSpan.FromSeconds(5));
+
+    private static string Disk(Setup setup, string relative) => Path.Combine(setup.Fixture.Root, relative);
+
+    [Fact]
+    public void WithoutADatabaseTheFilesServeAndTheDatabaseCantBeChosen()
+    {
+        using var fixture = new TestLibrary();
+        var paths = new LibraryPaths(fixture.Root);
+        var none = new SlateDatabase(null);
+        var assets = new AssetStore(Options.Create(new AssetOptions { RootPath = Path.Combine(fixture.DerivedRoot, "assets") }));
+        Assert.Equal(LibraryServing.Files, LibraryCutover.Decide(null, none, paths, new LibraryStore(paths), assets, null, NullLogger.Instance).Store);
+        Assert.Throws<InvalidOperationException>(() => LibraryCutover.Decide("database", none, paths, new LibraryStore(paths), assets, null, NullLogger.Instance));
+        Assert.Throws<InvalidOperationException>(() => LibraryCutover.Decide("postgres", none, paths, new LibraryStore(paths), assets, null, NullLogger.Instance));
+    }
+
+    [Fact]
+    public async Task TheFirstSwitchCopiesChecksAndRecordsItThenEachStartPutsTheFilesRight()
+    {
+        if (TestDatabase.Server is null) return;
+        using var fixture = new TestLibrary();
+        var setup = Start(fixture);
+        new NoteCommentStore(setup.Paths, new LibraryStore(setup.Paths)).Create(fixture.NoteId, new(new(CommentAnchor.Page), "Before the switch."));
+
+        var serving = Boot(setup, "database");
+        Assert.True(serving.ServesDatabase, serving.Detail);
+        Assert.IsType<DatabaseLibraryStore>(serving.Library);
+        Assert.Equal("database", await setup.Db.ScalarAsync<string>("select store from library"));
+        Assert.NotNull(await setup.Db.ScalarAsync<DateTime?>("select cutover_at from library"));
+        Assert.Equal("Before the switch.", serving.DatabaseComments!.Load(fixture.NoteId).Threads.Single().Comments[0].Body);
+
+        // Served from the database, written through to the files.
+        var note = serving.Library.CreateNote(new("Empty", "After"));
+        Assert.True(File.Exists(Disk(setup, "Empty/After.md")));
+
+        // A file lost while the API was down comes back at the next start; the database is the source now.
+        File.Delete(Disk(setup, "Empty/After.md"));
+        var again = Boot(setup, "database");
+        Assert.True(again.ServesDatabase);
+        Assert.Equal(note.Markdown, File.ReadAllText(Disk(setup, "Empty/After.md")));
+        Assert.Null(again.Detail);
+    }
+
+    [Fact]
+    public async Task TheFirstSwitchIsRefusedWhenTheCopyDoesntMatchTheFiles()
+    {
+        if (TestDatabase.Server is null) return;
+        using var fixture = new TestLibrary();
+        var setup = Start(fixture);
+        // A note the database can't hold (a NUL character) would be lost by the switch.
+        fixture.Write("Empty/Zero.md", $"---\nid: {Guid.NewGuid()}\n---\n# Zero\n\nA\0B\n");
+
+        var serving = Boot(setup, "database");
+        Assert.False(serving.ServesDatabase);
+        Assert.IsType<LibraryStore>(serving.Library);
+        Assert.Contains("refused", serving.Detail);
+        Assert.Equal("files", await setup.Db.ScalarAsync<string>("select store from library"));
+    }
+
+    [Fact]
+    public async Task SwitchingBackBringsTheFilesUpToDateAndKeepsTheDatabasesBulkOperationsAnswering()
+    {
+        if (TestDatabase.Server is null) return;
+        using var fixture = new TestLibrary();
+        var setup = Start(fixture);
+        var serving = Boot(setup, "database");
+        Assert.True(serving.ServesDatabase, serving.Detail);
+        var database = serving.Library;
+        var kept = database.CreateNote(new("Empty", "Kept", InitialMarkdown: "# Kept\n\nWritten while the database served.\n"));
+        database.CreateFolder(new("", "Box"));
+        var applied = database.PreviewBulk(new(Guid.NewGuid(), "move", ["Empty/Kept.md"], "Box"));
+        database.ApplyBulk(new(applied.OperationId, applied.Fingerprint));
+        var prepared = database.PreviewBulk(new(Guid.NewGuid(), "duplicate", ["Box/Kept.md"]));
+        var thread = new NoteCommentStore(setup.Paths, database, null, serving.DatabaseComments).Create(kept.Id, new(new(CommentAnchor.Page), "While the database served."));
+        // A write-through that never reached the files.
+        File.Delete(Disk(setup, "Box/Kept.md"));
+        File.Delete(Path.Combine(fixture.Root, ".slate", "comments", kept.Id.ToString("D") + ".json"));
+
+        var back = Boot(setup, "files");
+        Assert.False(back.ServesDatabase, back.Detail);
+        var files = Assert.IsType<LibraryStore>(back.Library);
+        Assert.Equal("files", await setup.Db.ScalarAsync<string>("select store from library"));
+        Assert.Null(await setup.Db.ScalarAsync<DateTime?>("select cutover_at from library"));
+        Assert.Equal(database.Read(kept.Id).Markdown, files.Read(kept.Id).Markdown);
+        Assert.Equal("Box/Kept.md", files.Read(kept.Id).Path);
+        Assert.Equal(thread.Id, new NoteCommentStore(setup.Paths, files).Read(kept.Id).Threads.Single().Id);
+
+        // What the database recorded about bulk operations still answers: status, a retry, and the IDs stay used.
+        Assert.Equal("completed", files.BulkStatus(applied.OperationId).State);
+        Assert.Equal("completed", files.ApplyBulk(new(applied.OperationId, applied.Fingerprint)).State);
+        Assert.Throws<LibraryPreconditionException>(() => files.ApplyBulk(new(applied.OperationId, "not the fingerprint")));
+        Assert.Equal("move", files.BulkOperationKind(applied.OperationId));
+        Assert.Throws<LibraryConflictException>(() => files.ApplyBulk(new(prepared.OperationId, prepared.Fingerprint)));
+        Assert.Throws<LibraryConflictException>(() => files.PreviewBulk(new(applied.OperationId, "delete", ["Box/Kept.md"])));
+        Assert.Throws<LibraryConflictException>(() => files.PreviewBulk(new(prepared.OperationId, "delete", ["Box/Kept.md"])));
+        Assert.Equal("prepared", files.BulkStatus(prepared.OperationId).State);
+
+        // A later start still knows them, and the copy from the files runs again.
+        var later = Boot(setup, "files");
+        Assert.Equal("completed", ((LibraryStore)later.Library).BulkStatus(applied.OperationId).State);
+        await LibraryMirror.SyncAsync(setup.Db.Source, ((LibraryStore)later.Library).Snapshot(), []);
+    }
+
+    [Fact]
+    public async Task SwitchingBackIsRefusedWhileTheFilesCantTakeEverythingTheDatabaseHolds()
+    {
+        if (TestDatabase.Server is null) return;
+        using var fixture = new TestLibrary();
+        var setup = Start(fixture);
+        var serving = Boot(setup, "database");
+        var note = serving.Library.CreateNote(new("Empty", "Mine"));
+        // A different note where the database's has to go: the export never overwrites it, so the files can't catch up.
+        File.Delete(Disk(setup, "Empty/Mine.md"));
+        fixture.Write("Empty/Mine.md", $"---\nid: {Guid.NewGuid()}\n---\n# Someone else\n");
+
+        var back = Boot(setup, "files");
+        Assert.True(back.ServesDatabase);
+        Assert.Contains("refused", back.Detail);
+        Assert.Equal("database", await setup.Db.ScalarAsync<string>("select store from library"));
+        Assert.Equal(note.Id, back.Library.ReadPath("Empty/Mine.md").Id);
+    }
+
+    [Fact]
+    public async Task ChangesMadeToTheFilesOutsideSlateAreTakenIntoTheDatabase()
+    {
+        if (TestDatabase.Server is null) return;
+        using var fixture = new TestLibrary();
+        var setup = Start(fixture);
+        var serving = Boot(setup, "database");
+        var path = Disk(setup, "Science/Databases/Note.md");
+        // A Git pull or restore changes the files, then asks the library to reread them.
+        File.WriteAllText(path, File.ReadAllText(path).Replace("From disk.", "Pulled from Git."));
+        serving.Library.Refresh();
+        Assert.Contains("Pulled from Git.", serving.Library.Read(fixture.NoteId).Markdown);
+        Assert.False(serving.Import!.Pending);
+        // The export check then has nothing to undo (it only gives the empty folder Empty its .gitkeep marker).
+        var check = new ExportCheckService(serving, NullLogger<ExportCheckService>.Instance).RunOnce();
+        Assert.Equal((1, 0), (check.Notes!.Rewritten, check.Notes.Failed));
+        Assert.Contains("Pulled from Git.", File.ReadAllText(path));
+        Assert.Equal(2L, await setup.Db.ScalarAsync<long>($"select max(revision) from item_versions where item_id = '{fixture.NoteId}'"));
+    }
+}

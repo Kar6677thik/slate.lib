@@ -331,8 +331,17 @@ public sealed class CommentFiles(LibraryPaths paths, GitSyncService? git = null)
     public IEnumerable<Guid> NoteIds() =>
         NoteCommentStore.Discover(paths.Root).Select(relative => Guid.Parse(relative[(NoteCommentStore.RelativeDirectory.Length + 1)..^5]));
 
-    /// <summary>Every comment file, as the copy into the database reads them.</summary>
-    public IReadOnlyList<NoteCommentFile> All() => [.. NoteIds().Select(Load)];
+    /// <summary>
+    /// Every comment file, as the copy into the database reads them. A comment folder that's there but can't be read is
+    /// an error, never taken for none (which would have the copy remove every comment from the database).
+    /// </summary>
+    public IReadOnlyList<NoteCommentFile> All()
+    {
+        var directory = Path.Combine(paths.Root, ".slate", "comments");
+        if (!Directory.Exists(directory) && Directory.EnumerateFileSystemEntries(Path.Combine(paths.Root, ".slate")).Any(entry => Path.GetFileName(entry) == "comments"))
+            throw new IOException("The comment folder can't be read.");
+        return [.. NoteIds().Select(Load)];
+    }
 
     /// <summary>
     /// Changes whenever a comment file is added, removed or rewritten (by Slate, a Git import or a hand edit), so the copy

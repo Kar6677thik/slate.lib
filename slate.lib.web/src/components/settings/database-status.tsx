@@ -7,6 +7,15 @@ import { useApi } from "@/lib/auth/context";
 export function describeDatabase(status: DatabaseStatus): { tone: "ok" | "warn" | "muted"; text: string } {
   if (status.state === "NotConfigured") return { tone: "muted", text: "Not set up on this server." };
   if (status.state === "Incompatible") return { tone: "warn", text: "Its schema is newer than this server. Notes are unaffected." };
+  const store = status.store;
+  if (store?.serving === "database") {
+    if (store.detail) return { tone: "warn", text: `Your notes are served from the database. ${store.detail}` };
+    const failed = (store.notes?.failed ?? 0) + (store.comments?.failed ?? 0);
+    if (failed > 0)
+      return { tone: "warn", text: `Your notes are served from the database; ${failed} file${failed === 1 ? "" : "s"} couldn't be brought up to date yet.` };
+    return { tone: "ok", text: "Your notes are served from the database, and the files match it." };
+  }
+  if (store?.detail) return { tone: "warn", text: store.detail };
   if (status.state !== "Ready") return { tone: "muted", text: "Connecting… Notes are unaffected." };
   const mirror = status.mirror;
   const check = mirror?.comparison;
@@ -37,7 +46,7 @@ export function DatabaseStatusPanel() {
     : query.data
       ? describeDatabase(query.data)
       : { tone: "muted" as const, text: "Checking…" };
-  const checked = query.error ? undefined : query.data?.mirror?.comparison?.checkedAt;
+  const checked = query.error ? undefined : (query.data?.store?.checkedAt ?? query.data?.mirror?.comparison?.checkedAt);
   return (
     <div className="database-status" data-tone={line.tone}>
       <span>Library database</span>

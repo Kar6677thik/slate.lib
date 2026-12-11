@@ -16,6 +16,20 @@ describe("describeDatabase", () => {
     expect(line.tone).toBe("warn");
     expect(line.text).toBe("Copy differs from your notes in 3 places. Your notes are unaffected.");
   });
+  it("says when the database serves, and whether the files caught up", () => {
+    const check = { checked: 10, rewritten: 0, failed: 0, extra: [] };
+    expect(describeDatabase({ ...ready, store: { serving: "database", notes: check, comments: check } })).toEqual({
+      tone: "ok",
+      text: "Your notes are served from the database, and the files match it.",
+    });
+    expect(describeDatabase({ ...ready, store: { serving: "database", notes: { ...check, failed: 2 }, comments: check } }).text).toBe(
+      "Your notes are served from the database; 2 files couldn't be brought up to date yet.",
+    );
+  });
+  it("shows why a switch was refused", () => {
+    const line = describeDatabase({ ...ready, store: { serving: "files", detail: "The first switch to the database was refused." } });
+    expect(line).toEqual({ tone: "warn", text: "The first switch to the database was refused." });
+  });
   it("is quiet when the server has no database", () => {
     expect(describeDatabase({ ...ready, state: "NotConfigured" })).toEqual({ tone: "muted", text: "Not set up on this server." });
   });

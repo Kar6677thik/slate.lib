@@ -790,6 +790,18 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
 
     public string BulkOperationKind(Guid operationId) => BulkRecordOf(operationId)?.Preview.Operation ?? files.BulkOperationKind(operationId);
 
+    /// <summary>
+    /// The preview and state of a bulk operation this store prepared, so that after switching back the file store still
+    /// answers its status and retries, and never takes its ID for another operation.
+    /// </summary>
+    public static (BulkPreview Preview, string State)? EarlierBulkOperation(NpgsqlDataSource source, Guid id)
+    {
+        using var command = source.CreateCommand("select preview::text, state from bulk_operations where id = @id");
+        command.Parameters.AddWithValue("id", id);
+        using var reader = command.ExecuteReader();
+        return reader.Read() ? (System.Text.Json.JsonSerializer.Deserialize<BulkPreview>(reader.GetString(0), BulkJson)!, reader.GetString(1)) : null;
+    }
+
     private BulkRecord? BulkRecordOf(Guid id)
     {
         using var command = Command("select preview::text, plan::text, state from bulk_operations where id = @id", ("id", id));

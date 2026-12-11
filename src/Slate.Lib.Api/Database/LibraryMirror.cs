@@ -44,10 +44,12 @@ public static class LibraryMirror
 
     /// <summary>
     /// Makes the database match the library. With <paramref name="comments"/> (every comment file), each note's comments
-    /// are made to match too; without, the comment tables are left as they are.
+    /// are made to match too; without, the comment tables are left as they are. Once the database serves the library this
+    /// refuses to run, unless <paramref name="importing"/>: the files changed outside Slate (a Git pull or restore) and
+    /// the database takes what they now hold, as the file store would have.
     /// </summary>
     public static async Task<MirrorRun> SyncAsync(NpgsqlDataSource source, LibrarySnapshot snapshot, IReadOnlyList<AssetMetadata> assets, CancellationToken cancellationToken = default,
-        IReadOnlyList<NoteCommentFile>? comments = null)
+        IReadOnlyList<NoteCommentFile>? comments = null, bool importing = false)
     {
         await using var connection = await source.OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -83,7 +85,7 @@ public static class LibraryMirror
         await using (var command = new NpgsqlCommand("select store from library where id = @id", connection, transaction))
         {
             command.Parameters.AddWithValue("id", snapshot.LibraryId);
-            if (await command.ExecuteScalarAsync(cancellationToken) is "database")
+            if (await command.ExecuteScalarAsync(cancellationToken) is "database" && !importing)
                 throw new MirrorRefusedException("The database serves the library now, so the copy from the files is off; nothing was copied.");
         }
 
@@ -174,8 +176,10 @@ public static class LibraryMirror
             // thread or comment ids another file also uses (copied by hand) would fail the copy on the database's keys, so
             // it's found first and named.
             var kept = comments.Where(file => file.Threads.Count > 0 && !HasNul(file)).ToList();
-            var reused = kept.SelectMany(file => file.Threads.SelectMany(thread => thread.Comments.Select(comment => comment.Id).Prepend(thread.Id)))
-                .GroupBy(id => id).Where(group => group.Count() > 1).Select(group => group.Key.ToString("D")).Take(3).ToList();
+            // Thread ids and comment ids are keys of separate tables, so each is checked on its own.
+            static IEnumerable<string> Reused(IEnumerable<Guid> ids) => ids.GroupBy(id => id).Where(group => group.Count() > 1).Select(group => group.Key.ToString("D"));
+            var reused = Reused(kept.SelectMany(file => file.Threads.Select(thread => thread.Id)))
+                .Concat(Reused(kept.SelectMany(file => file.Threads.SelectMany(thread => thread.Comments.Select(comment => comment.Id))))).Take(3).ToList();
             if (reused.Count > 0)
                 throw new MirrorRefusedException($"More than one comment file uses these thread or comment ids: {string.Join(", ", reused)}. Remove the copies; nothing was copied.");
             await Execute(connection, transaction, "delete from comment_threads where not (item_id = any(@ids))", cancellationToken, ("ids", kept.Select(file => file.NoteId).ToArray()));
