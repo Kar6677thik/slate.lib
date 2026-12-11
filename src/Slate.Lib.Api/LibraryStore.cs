@@ -17,7 +17,7 @@ public sealed record LibrarySnapshot(Guid LibraryId, string Version, IReadOnlyLi
 /// <summary>One note in a <see cref="LibrarySnapshot"/>: its id, path, title and exact Markdown source.</summary>
 public sealed record SnapshotNote(Guid Id, string Path, string Title, string Source);
 
-public sealed partial class LibraryStore
+public sealed partial class LibraryStore : ILibraryStore
 {
     private readonly LibraryPaths paths;
     private readonly SearchIndex? search;
@@ -262,9 +262,9 @@ public sealed partial class LibraryStore
     public NoteLinks Links(Guid id) =>
         links?.Read(id) ?? throw new InvalidOperationException("Links are not configured.");
 
-    internal T WithWriterLock<T>(Func<T> action) { lock (gate) return action(); }
+    public T WithWriterLock<T>(Func<T> action) { lock (gate) return action(); }
 
-    internal void RefreshAfterGitImport(IReadOnlyList<string> changedPaths)
+    public void RefreshAfterGitImport(IReadOnlyList<string> changedPaths)
     {
         lock (gate)
         {

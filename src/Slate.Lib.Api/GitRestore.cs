@@ -9,7 +9,7 @@ public sealed partial class LibraryStore
 
 public sealed partial class GitSyncService
 {
-    public async Task<LibraryNote> RestoreAsync(LibraryStore library, Guid id, RestoreNoteRequest request, CancellationToken token = default)
+    public async Task<LibraryNote> RestoreAsync(ILibraryStore library, Guid id, RestoreNoteRequest request, CancellationToken token = default)
     {
         if (request.Mode is not ("current" or "new" or "recover")) throw new ArgumentException("Choose restore, restore as new, or deleted-note recovery.");
         var historical = await HistoricalNoteAsync(id, request.Commit, token);
@@ -47,7 +47,7 @@ public sealed partial class GitSyncService
         }
         finally { gate.Release(); }
     }
-    public async Task<RecoveryPage> RecoverableAsync(LibraryStore library, CancellationToken token = default)
+    public async Task<RecoveryPage> RecoverableAsync(ILibraryStore library, CancellationToken token = default)
     {
         if (!IsRepository) return new([], false);
         await gate.WaitAsync(token);
