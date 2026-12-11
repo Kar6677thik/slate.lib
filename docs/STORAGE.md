@@ -68,7 +68,8 @@ The work lands in small pull requests, each safe to deploy alone:
 3. A schema change (migration 0003): deleting a note keeps its versions, comment threads and share links, since a deleted note can be recovered; the library records which store serves it, and the copy from the files stops once that's the database (done). The table changes comments, shares, bulk operations and replay need come with those steps.
 4. Database reads (`DatabaseLibraryStore`), compared against file reads in production after every copy, and passing the contract suite (done).
 5. Database writes, written through to the files (done). See "Database writes" below.
-6. Bulk operations, replay, the note workflows (answering a question, appending a capture, wiki export, link repair) and attachment cleanup.
+6. Replay, the note workflows (answering a question, appending a capture, wiki export, link repair) and attachment cleanup (done). See "Workflows, replay and cleanup" below.
+   - 6b. Bulk operations (move, copy, duplicate, rename and delete of a selection), each applied in one transaction, with their plans kept in the database.
 7. The export's verifier: it compares the files with the database every few seconds and rewrites any that differ.
 8. Comments.
 9. The switch itself, with the checks above and switching back. Then production switches.
@@ -86,7 +87,13 @@ The database store creates, saves, captures, renames, moves, copies and deletes 
 - **Deleted ids.** A deleted note's versions, comment threads and share links stay under its id, so creating a note with that id is refused, and so is a capture retried after its note was deleted. Recovering a deleted note (`Recover`, which Git restore's "recover" uses) may take it back, and the note's versions carry on from where they stopped.
 - **Attachments.** Uploads go to the asset store, not the database. When a saved note uses an attachment, its details are recorded in `assets` with the note's link, since after the switch no copy fills them in.
 - **Where the two stores differ.** The database holds only notes and folders. So a folder copies whole even when its directory holds other files (the file store refuses those), and the item count a folder delete reports counts only notes and folders. A delete still needs recursive confirmation when the folder's directory holds anything at all, and without it, the files are never deleted recursively.
-- **Not yet.** Bulk operations, replay, the note workflows and attachment cleanup still go through the file store, and the database copies the result; they move in step 6.
+- **Not yet.** Bulk operations still go through the file store, and the database copies the result; they move in step 6b. So does a refresh after the files change outside Slate (a Git pull or restore), until Git writes to the database.
+
+### Workflows, replay and cleanup (step 6)
+
+- **One copy of the workflows.** Answering a question, appending a capture, wiki export and link repair are written once (`NoteWorkflows`) against `ILibraryStore`. Each store runs that same code, reading and saving through itself under its writer lock, so the two make the same checks and the same change. The save is the store's ordinary save, so in the database it's a new version written through to the files.
+- **Replay** is the file store's code too, run against whichever store serves. Its receipts stay where they are, beside the operation journals in `.slate/operations/replay`, so work replayed before a switch (or before switching back) isn't done twice. Replaying the creation of a note that was deleted is refused in the database, as any new note with a deleted note's id is.
+- **Attachment cleanup** can't be undone, so the database store needs both sources to agree that no note uses the attachment: the file store's checks (every note file, and the attachment's age), then every note in the database. The attachment's row goes from `assets` in the same transaction as that last check; if removing the file fails, the row stays. A retry after the file is gone removes the row too.
 
 ## Migrations
 

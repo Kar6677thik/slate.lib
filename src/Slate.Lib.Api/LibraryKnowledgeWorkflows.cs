@@ -20,32 +20,8 @@ public sealed partial class LibraryStore
             return CreateNote(new(folder!, name, name, id, markdown));
         }
     }
-    public LibraryNote AnswerQuestion(Guid id, AnswerQuestionRequest request)
-    {
-        lock (gate)
-        {
-            var note = Read(id); if (note.Revision != request.Revision) throw new LibraryPreconditionException("The question changed. Review the latest version before answering.");
-            return Update(id, new(KnowledgeWorkflows.Answer(note.Markdown, request.Answer, request.AnsweredAt), request.Revision));
-        }
-    }
-    public CaptureAppendPreview PreviewCaptureAppend(Guid destinationId, Guid captureId)
-    {
-        lock (gate)
-        {
-            if (destinationId == captureId) throw new ArgumentException("Choose another note as destination.");
-            var destination = Read(destinationId); var capture = Read(captureId);
-            var next = KnowledgeWorkflows.AppendCapture(destination.Markdown, destination.Path, capture.Markdown, capture.Path);
-            if (Utf8.GetByteCount(next) > NoteDocument.MaxBytes) throw new InvalidDataException("The combined note exceeds the size limit.");
-            return new(captureId, destinationId, destination.Path, destination.Revision, capture.Revision, next);
-        }
-    }
-    public LibraryNote AppendCapture(Guid destinationId, AppendCaptureRequest request)
-    {
-        lock (gate)
-        {
-            var preview = PreviewCaptureAppend(destinationId, request.CaptureId);
-            if (preview.DestinationRevision != request.DestinationRevision || preview.CaptureRevision != request.CaptureRevision) throw new LibraryPreconditionException("A note changed after the append preview.");
-            return Update(destinationId, new(preview.ProposedMarkdown, preview.DestinationRevision));
-        }
-    }
+    // The workflows are shared with the database store (NoteWorkflows), so the two make the same change.
+    public LibraryNote AnswerQuestion(Guid id, AnswerQuestionRequest request) => NoteWorkflows.AnswerQuestion(this, id, request);
+    public CaptureAppendPreview PreviewCaptureAppend(Guid destinationId, Guid captureId) => NoteWorkflows.PreviewCaptureAppend(this, destinationId, captureId);
+    public LibraryNote AppendCapture(Guid destinationId, AppendCaptureRequest request) => NoteWorkflows.AppendCapture(this, destinationId, request);
 }

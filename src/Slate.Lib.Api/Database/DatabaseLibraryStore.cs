@@ -9,10 +9,11 @@ namespace Slate.Lib.Api.Database;
 /// The library served from the database (phase 3 of docs/STORAGE.md). Reads come from the database. Notes and folders
 /// are created, saved, renamed, moved, copied and deleted there, each change in one transaction that also records the
 /// note's new version, and each is then written through to the Markdown files (<see cref="LibraryStore.Export"/>), so Git,
-/// search and links follow; those reads still come from the file store. Bulk operations, replay and the note workflows
-/// still go through the file store and call <c>afterWrite</c> so the database catches up, until they move too. Every
-/// answer has to match the file store's, which the contract suite (LibraryStoreContract) and the mirror's read check
-/// enforce.
+/// search and links follow; those reads still come from the file store. Replay and the note workflows run the file
+/// store's own code (<see cref="NoteWorkflows"/>) against this store, and an attachment is cleaned up here. Bulk operations
+/// still go through the file store and call <c>afterWrite</c> so the database catches up, until they move too; so does
+/// a refresh after the files change outside Slate (a Git pull). Every answer has to match the file store's, which the
+/// contract suite (LibraryStoreContract) and the mirror's read check enforce.
 /// </summary>
 public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths paths, LibraryStore files, Action afterWrite, AssetStore? assets = null) : ILibraryStore
 {
@@ -144,29 +145,70 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     public BulkPreview PreviewBulk(BulkOperationRequest request) => files.PreviewBulk(request);
     public BulkOperationResult BulkStatus(Guid operationId) => files.BulkStatus(operationId);
     public string BulkOperationKind(Guid operationId) => files.BulkOperationKind(operationId);
-    public CaptureAppendPreview PreviewCaptureAppend(Guid destinationId, Guid captureId) => files.PreviewCaptureAppend(destinationId, captureId);
-    public NoteTextPreview PreviewWikiExport(Guid id) => files.PreviewWikiExport(id);
-    public NoteTextPreview PreviewLinkRepair(Guid id, LinkRepairRequest request) => files.PreviewLinkRepair(id, request);
     public AssetPage ListAssets(int page, bool unreferenced) => files.ListAssets(page, unreferenced);
     public AssetReferencePage AssetNotes(Guid id, int page) => files.AssetNotes(id, page);
-    public AssetCleanupPreview PreviewAssetCleanup(Guid id) => files.PreviewAssetCleanup(id);
     public T WithWriterLock<T>(Func<T> action) => files.WithWriterLock(action);
 
-    // Still made by the file store; the copy catches up after each one, even one that failed partway.
-    public LibraryNote Replay(ReplayNoteRequest request) => Delegate(() => files.Replay(request));
+    // Still made by the file store; the copy catches up after each one, even one that failed partway. A refresh is the
+    // files changing outside Slate (a Git pull or restore), so it goes this way until Git writes to the database.
     public void Refresh() => Delegate(() => { files.Refresh(); return 0; });
     public BulkOperationResult ApplyBulk(BulkApplyRequest request) => Delegate(() => files.ApplyBulk(request));
-    public LibraryNote AnswerQuestion(Guid id, AnswerQuestionRequest request) => Delegate(() => files.AnswerQuestion(id, request));
-    public LibraryNote AppendCapture(Guid destinationId, AppendCaptureRequest request) => Delegate(() => files.AppendCapture(destinationId, request));
-    public LibraryNote ApplyWikiExport(Guid id, WikiExportRequest request) => Delegate(() => files.ApplyWikiExport(id, request));
-    public LibraryNote ApplyLinkRepair(Guid id, LinkRepairRequest request) => Delegate(() => files.ApplyLinkRepair(id, request));
-    public AssetCleanupResult CleanupAsset(Guid id, AssetCleanupRequest request) => Delegate(() => files.CleanupAsset(id, request));
     public void RefreshAfterGitImport(IReadOnlyList<string> changedPaths) => Delegate(() => { files.RefreshAfterGitImport(changedPaths); return 0; });
 
     private T Delegate<T>(Func<T> change)
     {
         try { return change(); }
         finally { afterWrite(); }
+    }
+
+    // Replay and the note workflows are the file store's own code, reading and saving through this store. Replay's
+    // receipts stay beside the file store's operation journals (LibraryStore.Replay).
+    public LibraryNote Replay(ReplayNoteRequest request) => files.Replay(request, this);
+    public LibraryNote AnswerQuestion(Guid id, AnswerQuestionRequest request) => NoteWorkflows.AnswerQuestion(this, id, request);
+    public CaptureAppendPreview PreviewCaptureAppend(Guid destinationId, Guid captureId) => NoteWorkflows.PreviewCaptureAppend(this, destinationId, captureId);
+    public LibraryNote AppendCapture(Guid destinationId, AppendCaptureRequest request) => NoteWorkflows.AppendCapture(this, destinationId, request);
+    public NoteTextPreview PreviewWikiExport(Guid id) => NoteWorkflows.PreviewWikiExport(this, id);
+    public NoteTextPreview PreviewLinkRepair(Guid id, LinkRepairRequest request) => NoteWorkflows.PreviewLinkRepair(this, id, request);
+    public LibraryNote ApplyWikiExport(Guid id, WikiExportRequest request) => NoteWorkflows.ApplyWikiExport(this, id, request);
+    public LibraryNote ApplyLinkRepair(Guid id, LinkRepairRequest request) => NoteWorkflows.ApplyLinkRepair(this, id, request);
+
+    /// <summary>
+    /// The file store's checks (no note file uses the attachment, and it's at least a day old), and then the database's:
+    /// no note it holds uses it either. Removing an attachment can't be undone, so both sources have to agree.
+    /// </summary>
+    public AssetCleanupPreview PreviewAssetCleanup(Guid id) => files.WithWriterLock(() =>
+    {
+        var preview = files.PreviewAssetCleanup(id);
+        EnsureUnused(AllNotes(), id);
+        return preview;
+    });
+
+    public AssetCleanupResult CleanupAsset(Guid id, AssetCleanupRequest request) => files.WithWriterLock(() =>
+    {
+        var store = assets ?? throw new InvalidOperationException("Attachments are unavailable.");
+        // Already removed: a retry. Its row goes too, in case an earlier cleanup stopped between the two.
+        if (store.IsRemoved(id)) return Change(tx => (Forget(tx, id, new AssetCleanupResult(id, 0)), NoFiles));
+        if (request.LibraryVersion != LibraryVersion) throw new LibraryPreconditionException("The library changed. Preview cleanup again.");
+        var preview = PreviewAssetCleanup(id);
+        if (preview.Sha256 != request.Sha256) throw new LibraryPreconditionException("The attachment changed.");
+        // The row goes in the same transaction that checks no note uses it; if removing the file fails, it stays.
+        return Change(tx =>
+        {
+            EnsureUnused(tx.AllNotes(), id);
+            return (Forget(tx, id, store.RemoveUnreferenced(id, request.Sha256)), NoFiles);
+        });
+    });
+
+    private static void EnsureUnused(IEnumerable<LibraryNote> notes, Guid id)
+    {
+        foreach (var note in notes)
+            if (AssetReferences.Extract(note.Path, note.Markdown).Contains(id)) throw new LibraryConflictException("This attachment is still referenced by a note.");
+    }
+
+    private static T Forget<T>(Transaction tx, Guid id, T result)
+    {
+        tx.Execute("delete from assets where id = @id", ("id", id));
+        return result;
     }
 
     // Changes made here. Each checks what the file store checks, in the same order, so a refused change fails the same
@@ -578,6 +620,8 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         public List<string> TopLevelFolders() => Rows("select path from folders where strpos(path, '/') = 0 order by path", r => r.GetString(0));
 
         public LibraryNote? NoteById(Guid id) => Notes("kind = 'note' and id = @id", ("id", id)).FirstOrDefault();
+
+        public List<LibraryNote> AllNotes() => Notes("kind = 'note'");
 
         /// <summary>The notes anywhere under a folder.</summary>
         public List<LibraryNote> NotesUnder(string folder) => Notes("kind = 'note' and starts_with(path, @prefix) order by path", ("prefix", folder + "/"));
