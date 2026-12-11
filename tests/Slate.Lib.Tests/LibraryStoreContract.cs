@@ -408,6 +408,124 @@ public abstract class LibraryStoreContract
         Assert.NotEqual(day.Id, store.Daily(new(new DateOnly(2026, 12, 12))).Id);
     }
 
+    [Fact]
+    public void AQuestionIsAnsweredOnlyAtTheRevisionShown()
+    {
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var store = Open(fixture);
+        var id = Guid.NewGuid();
+        var question = store.CreateNote(new("Empty", "question", Id: id, InitialMarkdown: KnowledgeWorkflows.Question(id, "Postgres question", "Why?", DateTimeOffset.UtcNow)));
+        var answered = store.AnswerQuestion(id, new("Because.", question.Revision, DateTimeOffset.UtcNow));
+        Assert.Equal("answered", NoteDocument.Parse(answered.Markdown, answered.Path).Status);
+        Assert.Equal(answered, store.Read(id));
+        Assert.Throws<LibraryPreconditionException>(() => store.AnswerQuestion(id, new("Again.", question.Revision, DateTimeOffset.UtcNow)));
+        Assert.Throws<FileNotFoundException>(() => store.AnswerQuestion(Guid.NewGuid(), new("Nobody asked.", question.Revision, DateTimeOffset.UtcNow)));
+    }
+
+    [Fact]
+    public void ACaptureIsAppendedOnlyAsPreviewed()
+    {
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var store = Open(fixture);
+        var asset = Guid.NewGuid();
+        var capture = store.CreateNote(new("Empty", "capture", InitialMarkdown: $"A thought\n\n![image](../.assets/{asset}.png)\n"));
+        var target = store.Read(fixture.NoteId);
+        Assert.Throws<ArgumentException>(() => store.PreviewCaptureAppend(target.Id, target.Id));
+        var preview = store.PreviewCaptureAppend(target.Id, capture.Id);
+        // A preview changes nothing, and the capture's attachment link is rewritten for where it lands.
+        Assert.Equal(target, store.Read(target.Id));
+        Assert.Contains($"../../.assets/{asset}.png", preview.ProposedMarkdown);
+
+        store.Update(target.Id, new(target.Markdown + "Changed meanwhile.\n", target.Revision));
+        Assert.Throws<LibraryPreconditionException>(() => store.AppendCapture(target.Id, new(capture.Id, preview.DestinationRevision, preview.CaptureRevision)));
+        preview = store.PreviewCaptureAppend(target.Id, capture.Id);
+        var appended = store.AppendCapture(target.Id, new(capture.Id, preview.DestinationRevision, preview.CaptureRevision));
+        Assert.Equal(preview.ProposedMarkdown, appended.Markdown);
+        Assert.Contains("Changed meanwhile.", appended.Markdown);
+        Assert.Equal(appended, store.Read(target.Id));
+        // The capture itself stays until it's deleted on purpose.
+        Assert.Equal(capture, store.Read(capture.Id));
+    }
+
+    [Fact]
+    public void WikiLinksBecomeMarkdownLinksOnlyAsPreviewed()
+    {
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var store = Open(fixture);
+        var source = store.CreateNote(new("Empty", "Source", InitialMarkdown: $"[[id:{fixture.NoteId}#A real note|Read this]]\n[[Unknown]]\n`[[Unknown]]`"));
+        var preview = store.PreviewWikiExport(source.Id);
+        Assert.Single(preview.Changes);
+        Assert.Contains("[Read this](../Science/Databases/Note.md#a-real-note)", preview.ProposedMarkdown);
+        Assert.Contains("[[Unknown]]\n`[[Unknown]]`", preview.ProposedMarkdown);
+        Assert.Equal(source, store.Read(source.Id));
+
+        // The target moved, so the reviewed text is no longer the conversion: preview again.
+        store.Move(new("Science/Databases/Note.md", "Empty"));
+        Assert.Throws<LibraryPreconditionException>(() => store.ApplyWikiExport(source.Id, new(preview.Revision, preview.ProposedMarkdown)));
+        preview = store.PreviewWikiExport(source.Id);
+        var converted = store.ApplyWikiExport(source.Id, new(preview.Revision, preview.ProposedMarkdown));
+        Assert.Contains("[Read this](Note.md#a-real-note)", converted.Markdown);
+        Assert.Equal(converted, store.Read(source.Id));
+    }
+
+    [Fact]
+    public void ABrokenLinkIsRepairedToTheNoteChosen()
+    {
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var store = Open(fixture);
+        var one = store.CreateNote(new("Empty", "One", "Same"));
+        store.CreateNote(new("Empty", "Two", "Same"));
+        var source = store.CreateNote(new("Empty", "Source", InitialMarkdown: "See [[Same]]."));
+        var links = new LinkIndex();
+        links.Reconcile(store.AllNotes());
+        var link = Assert.Single(links.Read(source.Id).Outgoing);
+        Assert.Equal("ambiguous", link.State);
+
+        var request = new LinkRepairRequest(source.Revision, link.Start, one.Id, one.Revision);
+        Assert.Contains("[[id:" + one.Id, store.PreviewLinkRepair(source.Id, request).ProposedMarkdown);
+        Assert.Throws<LibraryPreconditionException>(() => store.PreviewLinkRepair(source.Id, request with { Start = link.Start + 1 }));
+        var changed = store.Update(one.Id, new(one.Markdown + "\nChanged", one.Revision));
+        Assert.Throws<LibraryPreconditionException>(() => store.ApplyLinkRepair(source.Id, request));
+        var repaired = store.ApplyLinkRepair(source.Id, request with { TargetRevision = changed.Revision });
+        Assert.Contains($"[[id:{one.Id}|Same]]", repaired.Markdown);
+        Assert.Equal(repaired, store.Read(source.Id));
+    }
+
+    [Fact]
+    public void QueuedWorkIsReplayedOnce()
+    {
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var store = Open(fixture);
+        var id = Guid.NewGuid();
+        var markdown = Note(id, "Offline");
+        var create = new ReplayNoteRequest(Guid.NewGuid(), id, "create", markdown, Create: new("Empty", "Offline", Id: id), LibraryId: store.LibraryId);
+        var created = store.Replay(create);
+        Assert.Equal(("Empty/Offline.md", "Offline"), (created.Path, created.Title));
+        Assert.Equal(created, store.Replay(create));
+        // An operation ID stands for one piece of work.
+        Assert.Throws<LibraryConflictException>(() => store.Replay(create with { Markdown = Note(id, "Something else") }));
+        Assert.Throws<LibraryConflictException>(() => store.Replay(create with { OperationId = Guid.NewGuid() }));
+        Assert.Throws<LibraryConflictException>(() => store.Replay(create with { OperationId = Guid.NewGuid(), LibraryId = Guid.NewGuid() }));
+
+        var edit = new ReplayNoteRequest(Guid.NewGuid(), id, "edit", created.Markdown + "Edited offline.\n", created.Revision);
+        var edited = store.Replay(edit);
+        Assert.Equal(edit.Markdown, edited.Markdown);
+        Assert.Equal(edited, store.Replay(edit));
+        Assert.Throws<LibraryPreconditionException>(() => store.Replay(edit with { OperationId = Guid.NewGuid(), Markdown = created.Markdown + "Again.\n" }));
+
+        var captureId = Guid.NewGuid();
+        var capture = new ReplayNoteRequest(Guid.NewGuid(), captureId, "capture", "", Capture: new(captureId, "Thought on the train", CapturedAt: new DateTimeOffset(2026, 12, 11, 8, 0, 0, TimeSpan.Zero)));
+        var captured = store.Replay(capture);
+        Assert.StartsWith("inbox/2026-12-11-", captured.Path);
+        Assert.Equal(captured, store.Replay(capture));
+        Assert.Equal(captured, store.Read(captureId));
+    }
+
     private static string Revision(Guid id, string path, string source)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -433,7 +551,7 @@ public sealed class FileLibraryStoreContractTests : LibraryStoreContract
 /// <summary>
 /// The contract, against the database store: each test's library is copied into a fresh database, which then serves it.
 /// Notes and folders change in the database and are written through to the files; what still goes through the file store
-/// (bulk operations, replay, the note workflows) is copied across after each change. Needs SLATE_TEST_POSTGRES, like
+/// (bulk operations, and a refresh from the files) is copied across after each change. Needs SLATE_TEST_POSTGRES, like
 /// <see cref="DatabaseTests"/>.
 /// </summary>
 public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, IDisposable
@@ -451,8 +569,8 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
         databases.Add(db);
         DatabaseMigrator.MigrateAsync(db.Source).GetAwaiter().GetResult();
         var paths = new LibraryPaths(fixture.Root);
-        var files = new LibraryStore(paths);
-        void Copy() => LibraryMirror.SyncAsync(db.Source, files.Snapshot(), []).GetAwaiter().GetResult();
+        var files = new LibraryStore(paths, null, null, null, assets);
+        void Copy() => LibraryMirror.SyncAsync(db.Source, files.Snapshot(), assets?.All().Assets ?? []).GetAwaiter().GetResult();
         Copy();
         return (new DatabaseLibraryStore(db.Source, paths, files, Copy, assets), files, db);
     }
@@ -662,6 +780,55 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
         foreach (var file in Directory.EnumerateFiles(Path.Combine(fixture.DerivedRoot, "assets"), asset.Id.ToString("D") + ".json", SearchOption.AllDirectories)) File.Delete(file);
         store.Update(capture.Id, new(capture.Markdown + "\nEdited.\n", capture.Revision));
         Assert.Equal(0L, await db.ScalarAsync<long>($"select count(*) from item_assets where item_id = '{capture.Id}'"));
+    }
+
+    [Fact]
+    public async Task AnAttachmentIsRemovedOnlyWhenNoNoteInEitherPlaceUsesIt()
+    {
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var root = Path.Combine(fixture.DerivedRoot, "assets");
+        var assets = new AssetStore(Microsoft.Extensions.Options.Options.Create(new AssetOptions { RootPath = root }));
+        var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==");
+        // Old enough to clean up (a new upload is kept a day, for notes still being saved).
+        async Task<AssetMetadata> UploadOld()
+        {
+            var uploaded = await assets.UploadAsync(Guid.NewGuid(), "dot.png", "image/png", new MemoryStream(png), png.Length, null, CancellationToken.None);
+            File.WriteAllText(Path.Combine(root, "metadata", uploaded.Id + ".json"), System.Text.Json.JsonSerializer.Serialize(uploaded with { CreatedAt = DateTimeOffset.UtcNow.AddDays(-2) },
+                new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)));
+            return uploaded;
+        }
+        var asset = await UploadOld();
+        var (store, files, db) = OpenBoth(fixture, assets);
+        var user = store.Capture(new(Guid.NewGuid(), "With a picture", AssetIds: [asset.Id]));
+        Assert.Throws<LibraryConflictException>(() => store.PreviewAssetCleanup(asset.Id));
+
+        // A note in the database still uses it, though its file no longer does (an export that failed): kept.
+        File.WriteAllText(Path.Combine(fixture.Root, user.Path), Note(user.Id, "No picture here"));
+        files.Refresh();
+        Assert.Throws<LibraryConflictException>(() => store.PreviewAssetCleanup(asset.Id));
+
+        store.Delete(new(user.Path, false));
+        var preview = store.PreviewAssetCleanup(asset.Id);
+        // The library changed after the preview: preview again.
+        store.CreateNote(new("Empty", "Another"));
+        Assert.Throws<LibraryPreconditionException>(() => store.CleanupAsset(asset.Id, new(preview.Sha256, preview.LibraryVersion)));
+        preview = store.PreviewAssetCleanup(asset.Id);
+        Assert.Equal(1L, await db.ScalarAsync<long>($"select count(*) from assets where id = '{asset.Id}'"));
+        Assert.Equal(png.Length, store.CleanupAsset(asset.Id, new(preview.Sha256, preview.LibraryVersion)).ReclaimedBytes);
+        Assert.True(assets.IsRemoved(asset.Id));
+        Assert.Equal(0L, await db.ScalarAsync<long>($"select count(*) from assets where id = '{asset.Id}'"));
+        // A retry finds it gone and says so.
+        Assert.Equal(0, store.CleanupAsset(asset.Id, new(preview.Sha256, preview.LibraryVersion)).ReclaimedBytes);
+
+        // A cleanup that stopped after the row went and before the file did: the attachment is still listed, and
+        // cleaning it up again finishes the job.
+        var interrupted = await UploadOld();
+        Assert.Equal(0L, await db.ScalarAsync<long>($"select count(*) from assets where id = '{interrupted.Id}'"));
+        Assert.Contains(store.ListAssets(0, true).Results, listed => listed.Metadata.Id == interrupted.Id);
+        preview = store.PreviewAssetCleanup(interrupted.Id);
+        Assert.Equal(png.Length, store.CleanupAsset(interrupted.Id, new(preview.Sha256, preview.LibraryVersion)).ReclaimedBytes);
+        Assert.True(assets.IsRemoved(interrupted.Id));
     }
 
     private static List<LibraryEntry> ListAll(LibraryStore files, string folder)
