@@ -856,6 +856,42 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
     }
 
     [Fact]
+    public void AFolderMovesOnlyIfEverythingTheFilesHoldInItCanGo()
+    {
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var (store, _, _) = OpenBoth(fixture);
+        var heard = new List<string>();
+        store.FoldersChanged += folder => { if (folder is not null) heard.Add(folder); };
+        store.CreateFolder(new("", "Project"));
+        var kept = store.CreateNote(new("Project", "Kept"));
+
+        // A note the files lack (an export that failed) would be left behind for good by a move: refused.
+        var file = Path.Combine(fixture.Root, "Project", "Kept.md");
+        var saved = File.ReadAllText(file);
+        File.Delete(file);
+        Assert.Throws<LibraryConflictException>(() => store.Move(new("Project", "Empty")));
+        Assert.Throws<LibraryConflictException>(() => store.PreviewBulk(new(Guid.NewGuid(), "move", ["Project"], "Empty")));
+        File.WriteAllText(file, saved);
+
+        // Another file the folder carries along must still fit at its new place, or the library couldn't read it there.
+        var deep = "";
+        foreach (var name in new[] { new string('a', 40), new string('b', 40), new string('c', 40) })
+        {
+            store.CreateFolder(new(deep, name));
+            deep = deep.Length == 0 ? name : deep + "/" + name;
+        }
+        File.WriteAllText(Path.Combine(fixture.Root, "Project", new string('x', 96) + ".pdf"), "a sidecar");
+        Assert.Throws<ArgumentException>(() => store.Move(new("Project", deep)));
+        Assert.Throws<ArgumentException>(() => store.PreviewBulk(new(Guid.NewGuid(), "move", ["Project"], deep)));
+        Assert.Empty(heard);
+        Assert.Equal(("Project/Kept.md", 0L), (store.Read(kept.Id).Path, store.ExportFailures));
+        // Within the limit, it goes along.
+        store.Move(new("Project", "Empty"));
+        Assert.True(File.Exists(Path.Combine(fixture.Root, "Empty", "Project", new string('x', 96) + ".pdf")));
+    }
+
+    [Fact]
     public void ABulkMoveWhoseLinkRepairWouldGrowANoteOverTheLimitIsRefusedAtThePreview()
     {
         if (Unavailable) return;

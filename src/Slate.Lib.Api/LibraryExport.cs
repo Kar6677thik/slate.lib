@@ -127,15 +127,17 @@ public sealed partial class LibraryStore
         if (found != id) throw new InvalidDataException($"The file at {relative} holds a different note; it was left alone.");
     }
 
-    // Every note file in a folder must be one the database has there too (and, for a move, at the same place inside it);
+    // Every note file in a folder must be one the database has there too (with placement, at the same place inside it);
     // otherwise moving or deleting the folder would carry off a note the database keeps somewhere else. The files on
-    // disk are read, not this store's index, which can be behind them.
-    private void ExpectFolder(string relative, IReadOnlyDictionary<Guid, string> holds, bool placement)
+    // disk are read, not this store's index, which can be behind them. Returns how many note files it found.
+    private int ExpectFolder(string relative, IReadOnlyDictionary<Guid, string> holds, bool placement)
     {
         var folder = paths.Resolve(relative);
-        if (!Directory.Exists(folder)) return;
+        if (!Directory.Exists(folder)) return 0;
+        var count = 0;
         foreach (var file in NoteFiles(folder))
         {
+            count++;
             var path = Path.GetRelativePath(paths.Root, file).Replace('\\', '/');
             var inside = path[relative.Length..];
             Guid? id;
@@ -144,6 +146,7 @@ public sealed partial class LibraryStore
             if (id is not { } found || !holds.TryGetValue(found, out var expected) || (placement && !string.Equals(expected, inside, PathComparison)))
                 throw new InvalidDataException($"The files hold a note at {path} that the database doesn't have there; the folder was left alone.");
         }
+        return count;
     }
 
     // The note files under a folder as the library sees them: extensions matched ignoring case as Discover does (*.md
@@ -225,6 +228,37 @@ public sealed partial class LibraryStore
         {
             try { ExpectFolder(relative, holds, placement: true); }
             catch (InvalidDataException exception) { throw new LibraryConflictException(exception.Message); }
+        }
+    }
+
+    /// <summary>
+    /// Refuses a folder move (before any listener hears of it) unless the folder on disk holds exactly the notes the
+    /// database has there, each at its place, none missing, and everything the library reads in it (any other file it
+    /// carries along included) is still a path the library accepts at its new place, such as within the length limit.
+    /// </summary>
+    internal void EnsureFolderMovable(string from, string to, IReadOnlyDictionary<Guid, string> holds)
+    {
+        lock (gate)
+        {
+            var full = paths.Resolve(from);
+            if (!Directory.Exists(full)) return;
+            int found;
+            try { found = ExpectFolder(from, holds, placement: true); }
+            catch (InvalidDataException exception) { throw new LibraryConflictException(exception.Message); }
+            // A note the files lack would be left behind for good: the move carries only what's on disk.
+            if (found != holds.Count) throw new LibraryConflictException("The files are missing a note the database has in this folder; the folder was left alone.");
+            foreach (var entry in VisibleEntries(full)) paths.Resolve(to + "/" + Path.GetRelativePath(full, entry).Replace('\\', '/'));
+        }
+    }
+
+    // What the library reads under a folder, as Discover walks it: hidden entries skipped and links never entered.
+    private static IEnumerable<string> VisibleEntries(string directory)
+    {
+        foreach (var entry in new DirectoryInfo(directory).EnumerateFileSystemInfos())
+        {
+            if (entry.Name.StartsWith('.') || entry.LinkTarget is not null) continue;
+            yield return entry.FullName;
+            if (entry is DirectoryInfo folder) foreach (var inner in VisibleEntries(folder.FullName)) yield return inner;
         }
     }
 

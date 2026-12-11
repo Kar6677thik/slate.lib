@@ -355,7 +355,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         if (item.IsDirectory)
         {
             var subtree = Subtree(tx, item.Path, path);
-            files.EnsureFolderHolds(item.Path, Holds(item.Path, subtree.Notes));
+            files.EnsureFolderMovable(item.Path, path, Holds(item.Path, subtree.Notes));
             files.AnnounceFolderGone(request.Path);
             return (new LibraryMutation(target, true), MoveFolder(tx, item.Path, path, subtree));
         }
@@ -383,7 +383,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         if (item.IsDirectory)
         {
             var subtree = Subtree(tx, item.Path, path);
-            files.EnsureFolderHolds(item.Path, Holds(item.Path, subtree.Notes));
+            files.EnsureFolderMovable(item.Path, path, Holds(item.Path, subtree.Notes));
             files.AnnounceFolderGone(request.SourcePath);
             return (new LibraryMutation(target, true), MoveFolder(tx, item.Path, path, subtree));
         }
@@ -554,7 +554,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
             var notes = item.IsDirectory ? tx.NotesUnder(item.Path) : [item.Note!];
             if (stored is not null) foreach (var path in folders) paths.Resolve(stored + path[item.Path.Length..]);
             if (item.IsDirectory && operation == "delete") files.EnsureDeletable(item.Path, Holds(item.Path, notes));
-            else if (item.IsDirectory && operation is "move" or "rename") files.EnsureFolderHolds(item.Path, Holds(item.Path, notes));
+            else if (item.IsDirectory && operation is "move" or "rename") files.EnsureFolderMovable(item.Path, stored!, Holds(item.Path, notes));
             foreach (var note in notes)
             {
                 bytes += Utf8.GetByteCount(note.Markdown);
@@ -647,7 +647,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
             {
                 var holds = root.Notes.ToDictionary(id => id, id => notes[id].Path[root.Path.Length..]);
                 if (preview.Operation == "delete") files.EnsureDeletable(root.Path, holds);
-                else files.EnsureFolderHolds(root.Path, holds);
+                else files.EnsureFolderMovable(root.Path, root.Target!, holds);
             }
             if (root.Target is not { } target) continue;
             // The folder it goes into must still be there, in the database and not only on disk.
