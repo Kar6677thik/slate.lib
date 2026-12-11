@@ -56,7 +56,7 @@ What stays the same for clients:
 - Errors keep their status codes.
 
 How it's kept safe:
-- **Write-through export.** After the switch, every change is still written to the Markdown files, and Git keeps committing them. So history, restore and recovery work unchanged, and switching back loses nothing. A failed export never fails the request: a verifier compares the files with the database every few seconds and rewrites any that differ.
+- **Write-through export.** After the switch, every change is still written to the Markdown files, and Git keeps committing them. So history, restore and recovery work unchanged, and switching back loses nothing. A failed export never fails the request: an export check compares the files with the database on a schedule and rewrites any that differ.
 - **The switch.** It's a setting (`Library__Store`). Before the first switch, the API copies the files into the database one last time and requires an exact match. Switching back first brings the files up to date from the database and checks them.
 - **What stays where.** Search (Lucene) and links stay in memory, loaded from whichever store serves. Devices stay in their file, so authentication never depends on the database.
 - **Comments, shares and notifications** move into the database, with their JSON files kept as an export.
@@ -70,8 +70,8 @@ The work lands in small pull requests, each safe to deploy alone:
 5. Database writes, written through to the files (done). See "Database writes" below.
 6. Replay, the note workflows (answering a question, appending a capture, wiki export, link repair) and attachment cleanup (done). See "Workflows, replay and cleanup" below.
    - 6b. Bulk operations (move, copy, duplicate, rename and delete of a selection), each applied in one transaction, with their plans kept in the database (migration 0004). See "Bulk operations" below.
-7. The export's verifier: it compares the files with the database every few seconds and rewrites any that differ.
-8. Comments.
+7. The export check: it compares the files with the database and rewrites any that differ (done; it runs on a schedule from step 9). See "The export check" below.
+8. Comments in the database, written through to their files (migration 0005) (done; they serve from the database from step 9). See "Comments" below.
 9. The switch itself, with the checks above and switching back. Then production switches. Switching back has to keep what the database recorded about bulk operations (and replay keeps its receipts in files already), so a client retrying an apply, or asking its status, still gets the answer, and an operation ID stays used.
 10. Shares and notifications.
 11. Git history into `item_versions`.
@@ -83,7 +83,7 @@ The database store creates, saves, captures, renames, moves, copies and deletes 
 - **One transaction per change.** It makes the same checks as the file store, in the same order, so a refused change fails with the same error. It takes the file store's writer lock and the copy's advisory lock, so changes stay in order and a copy from the files never runs halfway through one.
 - **Versions.** Every save writes a row to `item_versions` (`saved_by` is `slate`; the copy's rows say `mirror`), including a move or rename, since the path is part of a note's revision.
 - **Checked before anything changes.** Size, NUL characters, names, clashes, and every path a folder's contents would have at its new place (the 220-character limit) are checked before the transaction writes anything or folder listeners (share links) hear of it.
-- **Written through.** Once the change commits, the same change is made to the Markdown files (`LibraryStore.Export`), and the file store rereads, reindexes and marks it for Git as if it had made it. So search, links, snapshots and Git history follow the database. Each step names the note it expects; a file that holds a different note (one an earlier failure left behind) is never overwritten, moved or deleted. If writing the files fails, the change still stands, the file store rereads the disk so it serves what's really there, and `DatabaseLibraryStore.ExportFailures` counts it; the verifier (step 7) will bring the files back in line. Until it does, that change isn't in Git, so Git restore can't see it; the database keeps its versions, and restoring from `item_versions` comes with step 11.
+- **Written through.** Once the change commits, the same change is made to the Markdown files (`LibraryStore.Export`), and the file store rereads, reindexes and marks it for Git as if it had made it. So search, links, snapshots and Git history follow the database. Each step names the note it expects; a file that holds a different note (one an earlier failure left behind) is never overwritten, moved or deleted. If writing the files fails, the change still stands, the file store rereads the disk so it serves what's really there, and `DatabaseLibraryStore.ExportFailures` counts it; the export check (step 7) brings the files back in line. Until it does, that change isn't in Git, so Git restore can't see it; the database keeps its versions, and restoring from `item_versions` comes with step 11.
 - **Deleted ids.** A deleted note's versions, comment threads and share links stay under its id, so creating a note with that id is refused, and so is a capture retried after its note was deleted. Recovering a deleted note (`Recover`, which Git restore's "recover" uses) may take it back, and the note's versions carry on from where they stopped.
 - **Attachments.** Uploads go to the asset store, not the database. When a saved note uses an attachment, its details are recorded in `assets` with the note's link, since after the switch no copy fills them in.
 - **Where the two stores differ.** The database holds only notes and folders. So a folder copies whole even when its directory holds other files (the file store refuses those), and the item count a folder delete reports counts only notes and folders. A delete still needs recursive confirmation when the folder's directory holds anything at all, and without it, the files are never deleted recursively.
@@ -108,6 +108,33 @@ The database store creates, saves, captures, renames, moves, copies and deletes 
 - **Size.** A link repair that would take a note over 2 MiB is refused at the preview, like any other save that would.
 - **Case.** A bulk rename may change only the case of a name, on any platform, as in the file store.
 
+### The export check (step 7)
+
+`DatabaseLibraryStore.VerifyExport` makes the Markdown files hold what the database does, after a change whose write-through failed or an edit made to the files by hand. Step 9 runs it on a schedule once the database serves, and before switching back.
+- It rereads the files, then makes each folder the database has, and writes each note where the database puts it with its exact source, moving the note's file there first if the files hold it somewhere else.
+- Each repair is its own change to the files, made through the same export as any other change, so it follows the same rules: a file that holds a different note is never overwritten or moved, and a repair that can't be made is counted as failed while the rest still go ahead.
+- Nothing is deleted. A note or folder on disk that the database doesn't have is reported (`Extra`), since it may hold work the database never saw.
+- It runs under the writer lock, so no change happens halfway through it.
+- `DatabaseCommentFiles.VerifyFiles` does the same for comment files. A comment file that can't be read, or that names another note, is left alone and counted, since it may be the only copy of comments the database never saw. A note whose last thread was deleted while its file couldn't be written has no rows left, so the store remembers it until the check has emptied the file. A comment change and the check's repair of the same note never run at once.
+
+### Comments (step 8)
+
+- **Where they're kept.** `NoteCommentStore` decides what each comment change does; where a note's comments are kept is behind `ICommentFiles`. `CommentFiles` keeps them in `.slate/comments/{noteId}.json`, as before. `DatabaseCommentFiles` keeps them in `comment_threads` and `comments` and writes each change through to the note's file, so Git keeps comments as before. If that write fails, the change still stands, and `ExportFailures` counts it; the export check rewrites the file. Production keeps using the files until the switch.
+- **Exactly the file.** Migration 0005 adds what the file holds and the tables didn't: the order of threads and of each thread's comments (two can share a timestamp), and the title and path a linked answer note had when it was linked, which is what's shown once that note is gone. Read back, a note's comments serialize to the same bytes as its file.
+- **Time.** Postgres keeps time to the microsecond, so comment changes now record time to the microsecond in either store. Files written before then can hold finer times; files and database copies are compared as data, with times in UTC to the microsecond, so those count as the same.
+- **The copy.** The copy from the files brings each note's comments across too, and the check compares them. It runs again when a comment file changes, not only when notes do. A file with a NUL character is left out and reported, as notes are. Two files that use the same thread or comment ids (a file copied by hand) stop the copy, with their ids named, before it changes anything. New comments drop NUL characters, which the database can't hold.
+
+### Follow-up list
+
+Minor findings from review, left for later. Before step 9, a pull request merges once CI passes and no serious finding is open; minor ones go here. Step 9 is reviewed in full, and these are looked at again then.
+- **From #34 (bulk operations):**
+  - A folder that moves can hold two entries whose names differ only in case on a case-sensitive volume; the move preflight doesn't check that they'd still be told apart at the new place.
+  - Links (symlinks) under a moving folder are refused by the delete preflight but not looked at by the move preflight.
+  - A regular file at the source path of a planned folder isn't named in the refusal; the change still fails safely.
+  - The folder preflight walks every entry under the folder on disk, with no cap. A folder with a very large number of non-note files would make it slow.
+- **From #35 (export check and comments):**
+  - One unreadable Markdown file makes the reread at the start of `VerifyExport` fail, so nothing is checked or repaired until it's fixed. It should record such files, leave them alone, and still repair the rest. Decide how they're reported before step 9 schedules the check.
+
 ## Migrations
 
 - Migrations are embedded SQL files in `src/Slate.Lib.Api/Database/Migrations`, named `NNNN_name.sql` and numbered from 1 with no gaps.
@@ -116,7 +143,7 @@ The database store creates, saves, captures, renames, moves, copies and deletes 
 - If the database's schema is newer than the build, the API refuses to touch it (`Incompatible`). This stops an old image from running against a newer schema after a rollback.
 - Never edit a migration that has shipped. Add a new one instead.
 
-## Schema (migrations 0001 to 0004)
+## Schema (migrations 0001 to 0005)
 
 - **`items`** holds every library entry. `kind` is `note`, `image`, `file`, `table` or `sheet`. Other columns:
   - `path` is unique, ignoring case. `folder` is generated from `path`.
@@ -128,7 +155,7 @@ The database store creates, saves, captures, renames, moves, copies and deletes 
 - **`item_versions`** keeps earlier revisions of an item, with who saved each (`saved_by`: `slate` or `mirror`). Deleting the item keeps them (migration 0003), and the same goes for its comment threads and share links, so a recovered note gets them back. A note that comes back numbers its revisions on from the ones it kept.
 - **`library.store`** says which store serves the library: `files` (the default; the database holds a checked copy) or `database` (after the cutover, with `cutover_at`). While it's `database`, the copy from the files refuses to run.
 - **`folders`** holds folder paths, including empty folders. A check rejects leading, trailing or doubled slashes.
-- **`comment_threads`** and **`comments`** hold review comments. A comment's author is a `user` or an `agent`.
+- **`comment_threads`** and **`comments`** hold review comments. A comment's author is a `user` or an `agent`. Migration 0005 adds each thread's and comment's `position` (their order in the note's comment file) and a linked note's `linked_title` and `linked_path`.
 - **`shares`** holds share links. Only a hash of each token is stored.
 - **`notifications`**, **`devices`**, **`assets`** and **`item_assets`** move the remaining file-based state into the database.
 - **`bulk_operations`** (migration 0004) holds each bulk operation the database store prepared: the preview, the plan applying it carries out, and whether it's `prepared` or `committed`.

@@ -32,6 +32,70 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     /// </summary>
     public long ExportFailures => Interlocked.Read(ref exportFailures);
 
+    /// <summary>
+    /// The export check (step 7 of docs/STORAGE.md): makes the Markdown files hold what the database does, after a change
+    /// whose write-through failed or an edit made to the files by hand. Each folder the database has is made; each note is
+    /// written where the database puts it, with its exact source, moved there first if the files hold it elsewhere. Every
+    /// repair is its own change to the files, so one that can't be made (a different note in the way, say) is counted and
+    /// the rest still go ahead. Nothing on disk is ever deleted: a note or folder the database doesn't have is reported, not
+    /// removed, since it may hold work the database never saw. Runs under the writer lock, so no change interleaves.
+    /// </summary>
+    public ExportCheck VerifyExport() => files.WithWriterLock(() =>
+    {
+        List<string> folders;
+        List<LibraryNote> notes;
+        using (var connection = source.OpenConnection())
+        using (var transaction = connection.BeginTransaction(System.Data.IsolationLevel.RepeatableRead))
+        {
+            var tx = new Transaction(connection, transaction, assets);
+            folders = tx.Rows("select path from folders", r => r.GetString(0));
+            notes = tx.AllNotes();
+            transaction.Commit();
+        }
+        // The files as they are now, not as this store last saw them.
+        files.Refresh();
+        var disk = files.Snapshot();
+        int rewritten = 0, failed = 0;
+        void Repair(params FileChange[] changes)
+        {
+            try { files.Export(changes); rewritten++; }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException or LibraryConflictException) { failed++; }
+        }
+
+        var onDisk = disk.Folders.ToHashSet(StringComparer.Ordinal);
+        var present = new List<string>();
+        // Parents first, so each folder is made inside the one above it.
+        foreach (var folder in folders.OrderBy(path => path.Count(c => c == '/')).ThenBy(path => path, StringComparer.Ordinal))
+        {
+            if (onDisk.Remove(folder)) { present.Add(folder); continue; }
+            // The same folder spelled another way, where the volume ignores case, can't be put right by making it again.
+            if (Directory.Exists(paths.Resolve(folder))) { failed++; continue; }
+            Repair(new FileChange.AddFolder(folder));
+        }
+
+        var held = disk.Notes.ToDictionary(note => note.Id);
+        foreach (var note in notes.OrderBy(note => note.Path, StringComparer.Ordinal))
+        {
+            if (!held.Remove(note.Id, out var copy)) { Repair(new FileChange.WriteNote(note.Id, note.Path, note.Markdown)); continue; }
+            var moved = !string.Equals(copy.Path, note.Path, StringComparison.Ordinal);
+            if (!moved && copy.Source == note.Markdown) continue;
+            var changes = new List<FileChange>();
+            if (moved) changes.Add(new FileChange.MoveItem(copy.Path, note.Path, note.Id));
+            if (copy.Source != note.Markdown) changes.Add(new FileChange.WriteNote(note.Id, note.Path, note.Markdown));
+            Repair([.. changes]);
+        }
+        // An empty folder is kept in Git only by its marker, which an export that stopped partway may not have written.
+        // Checked once the notes are back where they belong, so a folder emptied only for now isn't given one.
+        foreach (var folder in present)
+        {
+            var full = paths.Resolve(folder);
+            if (!File.Exists(Path.Combine(full, ".gitkeep")) && Directory.Exists(full) && !Directory.EnumerateFileSystemEntries(full).Any())
+                Repair(new FileChange.AddFolder(folder));
+        }
+        var extra = held.Values.Select(note => note.Path).Concat(onDisk).Order(StringComparer.Ordinal).ToList();
+        return new ExportCheck(notes.Count + folders.Count, rewritten, failed, extra);
+    });
+
     public int NoteCount => (int)Scalar<long>("select count(*) from items where kind = 'note'", []);
 
     public FolderPage List(string relative, int page)
