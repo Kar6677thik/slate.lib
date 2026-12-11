@@ -78,7 +78,11 @@ public sealed partial class LibraryStore
                             // alias) isn't taken for a second copy. Where the volume ignores case, the old spelling of a
                             // case-only rename still finds the same file. The index is rebuilt afterwards either way.
                             if (id is { } moved) notes[moved] = to;
-                            else foreach (var (holding, inside) in holds ?? new Dictionary<Guid, string>()) notes[holding] = to + inside;
+                            else
+                                foreach (var (holding, inside) in holds ?? new Dictionary<Guid, string>())
+                                    // Only a note whose file was in the folder moved with it; one held elsewhere (an earlier
+                                    // failure) stays where the index has it.
+                                    if (notes.TryGetValue(holding, out var was) && string.Equals(was, from + inside, PathComparison)) notes[holding] = to + inside;
                             break;
                         case FileChange.DeleteItem(var relative, var id, var recursive, var holds):
                             structural = true;
@@ -92,7 +96,7 @@ public sealed partial class LibraryStore
                             }
                             else if (Directory.Exists(target))
                             {
-                                ExpectFolder(relative, holds ?? new Dictionary<Guid, string>(), placement: false);
+                                ExpectFolder(relative, holds ?? new Dictionary<Guid, string>(), placement: true);
                                 if (!recursive) { var keep = Path.Combine(target, ".gitkeep"); if (File.Exists(keep)) File.Delete(keep); }
                                 Directory.Delete(target, recursive);
                             }
@@ -207,7 +211,19 @@ public sealed partial class LibraryStore
                     else if (name != ".gitkeep" && (name.StartsWith('.') || !name.EndsWith(".md", StringComparison.OrdinalIgnoreCase)))
                         throw new LibraryConflictException("This folder contains unsupported files; review them outside Slate.");
                 }
-            try { ExpectFolder(relative, holds, placement: false); }
+            EnsureFolderHolds(relative, holds);
+        }
+    }
+
+    /// <summary>
+    /// Refuses to let a folder go or move (before any listener hears of it) unless every note file in it on disk is one the
+    /// database holds there, at the same place: the export would refuse it after the change committed otherwise.
+    /// </summary>
+    internal void EnsureFolderHolds(string relative, IReadOnlyDictionary<Guid, string> holds)
+    {
+        lock (gate)
+        {
+            try { ExpectFolder(relative, holds, placement: true); }
             catch (InvalidDataException exception) { throw new LibraryConflictException(exception.Message); }
         }
     }

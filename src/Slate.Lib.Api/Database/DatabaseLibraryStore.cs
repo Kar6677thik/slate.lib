@@ -120,6 +120,28 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         return [.. found.OrderBy(entry => entry.Path, StringComparer.OrdinalIgnoreCase)];
     }
 
+    /// <summary>
+    /// Every note at a path: the note itself, or all notes under a folder. From the database, so what a change committed
+    /// (the notes a copy made, say) is what's reported, even if writing them to the files failed.
+    /// </summary>
+    public IReadOnlyList<LibraryNote> NotesAt(string relative)
+    {
+        paths.Resolve(relative, true);
+        if (relative.Length == 0) return AllNotes();
+        if (Find(relative) is { } note) return [note];
+        if (!HasFolder(relative)) return [];
+        var prefix = relative + "/";
+        var found = new List<LibraryNote>();
+        using var command = Command("select id, path, title, body from items where kind = 'note' and starts_with(lower(path), lower(@prefix))", ("prefix", prefix));
+        using var reader = command.ExecuteReader();
+        while (reader.Read())
+        {
+            var (id, path, body) = (reader.GetGuid(0), reader.GetString(1), reader.GetString(3));
+            if (path.StartsWith(prefix, LibraryStore.PathComparison)) found.Add(new(id, path, reader.GetString(2), body, LibraryStore.Revision(id, path, body)));
+        }
+        return [.. found.OrderBy(note => note.Path, StringComparer.Ordinal)];
+    }
+
     public IReadOnlyList<LibraryNote> AllNotes()
     {
         var notes = new List<LibraryNote>();
@@ -134,10 +156,9 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     }
 
     // Still answered by the file store, which every change is written through to: snapshots feed the copy itself, and
-    // details, search, links, previews, bulk state and attachments move in later steps.
+    // details, search, links and attachments move in later steps.
     public LibrarySnapshot Snapshot() => files.Snapshot();
     public ItemDetails Details(string relative) => files.Details(relative);
-    public IReadOnlyList<LibraryNote> NotesAt(string relative) => files.NotesAt(relative);
     public SearchPage Search(string query, int page, int pageSize) => files.Search(query, page, pageSize);
     public SearchPage SmartView(string view, int page, int pageSize) => files.SmartView(view, page, pageSize);
     public NoteLinks Links(Guid id) => files.Links(id);
@@ -334,6 +355,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         if (item.IsDirectory)
         {
             var subtree = Subtree(tx, item.Path, path);
+            files.EnsureFolderHolds(item.Path, Holds(item.Path, subtree.Notes));
             files.AnnounceFolderGone(request.Path);
             return (new LibraryMutation(target, true), MoveFolder(tx, item.Path, path, subtree));
         }
@@ -361,6 +383,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         if (item.IsDirectory)
         {
             var subtree = Subtree(tx, item.Path, path);
+            files.EnsureFolderHolds(item.Path, Holds(item.Path, subtree.Notes));
             files.AnnounceFolderGone(request.SourcePath);
             return (new LibraryMutation(target, true), MoveFolder(tx, item.Path, path, subtree));
         }
@@ -423,9 +446,10 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
             // confirmation before it goes with its folder.
             if (item.IsDirectory && !request.Recursive && (count > 1 || files.HoldsAnything(item.Path)))
                 throw new LibraryConflictException("The folder is not empty; recursive confirmation is required.");
-            var holds = item.IsDirectory ? tx.NotesUnder(item.Path).ToDictionary(note => note.Id, note => note.Path[item.Path.Length..]) : null;
+            var holds = item.IsDirectory ? Holds(item.Path, tx.NotesUnder(item.Path)) : null;
             if (item.IsDirectory)
             {
+                files.EnsureFolderHolds(item.Path, holds!);
                 files.AnnounceFolderGone(request.Path);
                 tx.Execute("delete from items where starts_with(path, @prefix)", ("prefix", item.Path + "/"));
                 tx.Execute("delete from folders where path = @path or starts_with(path, @prefix)", ("path", item.Path), ("prefix", item.Path + "/"));
@@ -529,7 +553,8 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
             var folders = item.IsDirectory ? tx.FoldersFrom(item.Path) : [];
             var notes = item.IsDirectory ? tx.NotesUnder(item.Path) : [item.Note!];
             if (stored is not null) foreach (var path in folders) paths.Resolve(stored + path[item.Path.Length..]);
-            if (operation == "delete" && item.IsDirectory) files.EnsureDeletable(item.Path, notes.ToDictionary(note => note.Id, note => note.Path[item.Path.Length..]));
+            if (item.IsDirectory && operation == "delete") files.EnsureDeletable(item.Path, Holds(item.Path, notes));
+            else if (item.IsDirectory && operation is "move" or "rename") files.EnsureFolderHolds(item.Path, Holds(item.Path, notes));
             foreach (var note in notes)
             {
                 bytes += Utf8.GetByteCount(note.Markdown);
@@ -547,7 +572,8 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         }
 
         // Links between the notes selected follow them (to the copies, for a copy), as the file store rewrites them.
-        var all = tx.AllNotes();
+        // A delete rewrites nothing, so it needn't read the whole library; the others resolve links against all of it.
+        var all = operation == "delete" ? [] : tx.AllNotes();
         var links = new LinkIndex();
         links.Reconcile(all);
         var planNotes = selected.Select(entry =>
@@ -615,8 +641,14 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         {
             if (root.IsDirectory && (!tx.FoldersFrom(root.Path).SequenceEqual(root.Folders) || !tx.NotesUnder(root.Path).Select(note => note.Id).Order().SequenceEqual(root.Notes.Order())))
                 throw new LibraryPreconditionException("The folder contents changed since the preview.");
-            if (root.IsDirectory && preview.Operation == "delete")
-                files.EnsureDeletable(root.Path, root.Notes.ToDictionary(id => id, id => notes[id].Path[root.Path.Length..]));
+            // Every note file on disk in a folder that goes or moves is one the plan covers, checked before any listener
+            // hears of it; the export would refuse it after the change committed otherwise.
+            if (root.IsDirectory && preview.Operation is "delete" or "move" or "rename")
+            {
+                var holds = root.Notes.ToDictionary(id => id, id => notes[id].Path[root.Path.Length..]);
+                if (preview.Operation == "delete") files.EnsureDeletable(root.Path, holds);
+                else files.EnsureFolderHolds(root.Path, holds);
+            }
             if (root.Target is not { } target) continue;
             // The folder it goes into must still be there, in the database and not only on disk.
             if (Parent(target) is { Length: > 0 } parent && !tx.FolderStored(parent))
@@ -767,6 +799,10 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     {
         if (Utf8.GetByteCount(markdown) > NoteDocument.MaxBytes) throw new InvalidDataException("Markdown note exceeds 2 MiB.");
     }
+
+    /// <summary>The notes in a folder, each with its place inside it, as the export checks the files against.</summary>
+    private static Dictionary<Guid, string> Holds(string folder, IEnumerable<LibraryNote> notes) =>
+        notes.ToDictionary(note => note.Id, note => note.Path[folder.Length..]);
 
     private static IReadOnlyList<FileChange> MoveNote(Guid id, string from, string to, string before, string after) =>
         before == after ? [new FileChange.MoveItem(from, to, id)] : [new FileChange.MoveItem(from, to, id), new FileChange.WriteNote(id, to, after)];

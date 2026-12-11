@@ -736,6 +736,10 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
             Assert.Equal("completed", store.ApplyBulk(new(preview.OperationId, preview.Fingerprint, repair)).State);
         }
         Apply("copy", ["Project"], "Empty");
+        // What a change made is reported from the database, as a notification lists it.
+        Assert.Equal(["Empty/Project/Parts/Part.md", "Empty/Project/Plan.md"], store.NotesAt("Empty/Project").Select(n => n.Path));
+        Assert.Equal("Empty/Project/Plan.md", Assert.Single(store.NotesAt("Empty/Project/Plan.md")).Path);
+        Assert.Empty(store.NotesAt("Empty/Nothing here"));
         Apply("move", ["Project"], "Science", repair: true);
         Apply("rename", ["Science/Project/Plan.md"], name: "Roadmap", repair: true);
         Apply("duplicate", ["Science/Project/Parts"]);
@@ -821,6 +825,34 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
         Assert.Equal("prepared", store.BulkStatus(preview.OperationId).State);
         Assert.Equal(0, store.ExportFailures);
         Assert.Throws<LibraryConflictException>(() => store.PreviewBulk(new(Guid.NewGuid(), "rename", ["Science/Databases/Note.md"], NewName: "NOTE")));
+    }
+
+    [Fact]
+    public void ABulkFolderMoveOrDeleteIsRefusedBeforeListenersHearIfTheFilesHoldOtherNotes()
+    {
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var (store, _, _) = OpenBoth(fixture);
+        var heard = new List<string>();
+        store.FoldersChanged += folder => { if (folder is not null) heard.Add(folder); };
+        store.CreateFolder(new("", "Project"));
+        var kept = store.CreateNote(new("Project", "Kept"));
+        var move = store.PreviewBulk(new(Guid.NewGuid(), "move", ["Project"], "Empty"));
+        var delete = store.PreviewBulk(new(Guid.NewGuid(), "delete", ["Project"]));
+
+        // A note only on disk turned up in the folder after the previews.
+        File.WriteAllText(Path.Combine(fixture.Root, "Project", "Unseen.md"), Note(Guid.NewGuid(), "Unseen"));
+        Assert.Throws<LibraryConflictException>(() => store.ApplyBulk(new(move.OperationId, move.Fingerprint)));
+        File.Delete(Path.Combine(fixture.Root, "Project", "Unseen.md"));
+        // A second file holding the same note isn't taken for it either.
+        File.WriteAllText(Path.Combine(fixture.Root, "Project", "Twin.md"), kept.Markdown);
+        Assert.Throws<LibraryConflictException>(() => store.ApplyBulk(new(delete.OperationId, delete.Fingerprint)));
+        Assert.Empty(heard);
+        Assert.Equal(("Project/Kept.md", 0L), (store.Read(kept.Id).Path, store.ExportFailures));
+        File.Delete(Path.Combine(fixture.Root, "Project", "Twin.md"));
+        store.ApplyBulk(new(move.OperationId, move.Fingerprint));
+        Assert.Equal(["Project"], heard);
+        Assert.Equal("Empty/Project/Kept.md", store.Read(kept.Id).Path);
     }
 
     [Fact]
@@ -914,9 +946,10 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
         Assert.Equal(3, store.ExportFailures);
         Assert.Equal("Empty/Back.md", store.Read(back.Id).Path);
         Assert.False(File.Exists(Path.Combine(fixture.Root, "Empty", "Back.md")));
-        store.Delete(new("Science/Databases", true));
-        Assert.Equal(4, store.ExportFailures);
-        Assert.False(store.ContainsNote(other.Id));
+        // A folder whose files hold a note the database doesn't have there is refused before it goes.
+        Assert.Throws<LibraryConflictException>(() => store.Delete(new("Science/Databases", true)));
+        Assert.Equal(3, store.ExportFailures);
+        Assert.True(store.ContainsNote(other.Id));
         Assert.Equal("Science/Databases/Note.md", files.Read(fixture.NoteId).Path);
     }
 
@@ -929,20 +962,20 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
         var (store, _, _) = OpenBoth(fixture);
         string OnDisk(string path) => Path.Combine(fixture.Root, path);
 
-        // A note's file moved into a folder behind the stores' backs isn't deleted with that folder.
+        // A note's file moved into a folder behind the stores' backs isn't deleted with that folder: the delete is refused
+        // before anything changes.
         var stray = store.CreateNote(new("Empty", "B"));
         store.CreateFolder(new("", "Box"));
         File.Move(OnDisk("Empty/B.md"), OnDisk("Box/B.md"));
-        store.Delete(new("Box", true));
-        Assert.Equal(1, store.ExportFailures);
+        Assert.Throws<LibraryConflictException>(() => store.Delete(new("Box", true)));
+        Assert.True(store.FolderExists("Box"));
         Assert.True(File.Exists(OnDisk("Box/B.md")));
         Assert.True(store.ContainsNote(stray.Id));
         // The same for a note whose extension is upper case.
         var upper = store.CreateNote(new("Empty", "C.MD"));
         store.CreateFolder(new("", "Crate"));
         File.Move(OnDisk("Empty/C.MD"), OnDisk("Crate/C.MD"));
-        store.Delete(new("Crate", true));
-        Assert.Equal(2, store.ExportFailures);
+        Assert.Throws<LibraryConflictException>(() => store.Delete(new("Crate", true)));
         Assert.True(File.Exists(OnDisk("Crate/C.MD")));
         Assert.True(store.ContainsNote(upper.Id));
 
@@ -952,7 +985,6 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
         try { Directory.CreateSymbolicLink(OnDisk("Looped/.cache/loop"), OnDisk("Looped")); }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
         store.Delete(new("Looped", true));
-        Assert.Equal(2, store.ExportFailures);
         Assert.False(Directory.Exists(OnDisk("Looped")));
 
         // Two notes whose files swapped places aren't moved with their folder as if each were the other.
@@ -962,9 +994,10 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
         File.Move(OnDisk("Pair/a.md"), OnDisk("Pair/tmp.md"));
         File.Move(OnDisk("Pair/b.md"), OnDisk("Pair/a.md"));
         File.Move(OnDisk("Pair/tmp.md"), OnDisk("Pair/b.md"));
-        store.Rename(new("Pair", "Twins"));
-        Assert.Equal(3, store.ExportFailures);
+        Assert.Throws<LibraryConflictException>(() => store.Rename(new("Pair", "Twins")));
         Assert.True(Directory.Exists(OnDisk("Pair")));
+        Assert.True(store.FolderExists("Pair"));
+        Assert.Equal(0, store.ExportFailures);
 
         // A move into a folder the files don't have is refused before anything changes or any listener hears.
         store.CreateFolder(new("", "Elsewhere"));
