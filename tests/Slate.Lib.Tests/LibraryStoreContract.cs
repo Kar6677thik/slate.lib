@@ -65,7 +65,9 @@ public abstract class LibraryStoreContract
         var store = Open(fixture);
         if (LibraryStore.PathComparison == StringComparison.Ordinal)
         {
-            Assert.Throws<FileNotFoundException>(() => store.ReadPath("science/databases/note.md"));
+            Assert.Throws<FileNotFoundException>(() => store.ReadPath("Science/Databases/note.md"));
+            // A wrong-case folder on the way is a missing folder. Either way the API answers 404.
+            Assert.Throws<DirectoryNotFoundException>(() => store.ReadPath("science/databases/Note.md"));
             Assert.Throws<DirectoryNotFoundException>(() => store.List("science", 0));
         }
         else Assert.Equal(fixture.NoteId, store.ReadPath("science/databases/note.md").Id);

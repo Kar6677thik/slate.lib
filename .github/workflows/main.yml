@@ -156,7 +156,7 @@ jobs:
           cache: true
           cache-dependency-path: "**/*.csproj"
       - name: Test the library database
-        run: dotnet test tests/Slate.Lib.Tests/Slate.Lib.Tests.csproj --filter "FullyQualifiedName~DatabaseTests|FullyQualifiedName~MirrorTests"
+        run: dotnet test tests/Slate.Lib.Tests/Slate.Lib.Tests.csproj --filter "FullyQualifiedName~DatabaseTests|FullyQualifiedName~MirrorTests|FullyQualifiedName~StoreContractTests"
 
   # Builds the backup image and runs a real backup and restore drill against two throwaway Postgres servers.
   validate-backup:

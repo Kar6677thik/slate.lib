@@ -104,7 +104,7 @@ The database tests need a real Postgres. Without one, they pass without doing an
 
 ```bash
 export SLATE_TEST_POSTGRES="Host=127.0.0.1;Port=5432;Username=slate;Password=...;Database=postgres"
-dotnet test tests/Slate.Lib.Tests --filter "FullyQualifiedName~DatabaseTests|FullyQualifiedName~MirrorTests"
+dotnet test tests/Slate.Lib.Tests --filter "FullyQualifiedName~DatabaseTests|FullyQualifiedName~MirrorTests|FullyQualifiedName~StoreContractTests"
 ```
 
 Each test creates a database named `slate_test_<random>` and drops it afterwards. CI runs these tests in the `validate-postgres` job, against the same Postgres image the cluster uses.
