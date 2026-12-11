@@ -192,18 +192,35 @@ public sealed class MirrorTests
         await using var db = await TestDatabase.CreateAsync();
         await DatabaseMigrator.MigrateAsync(db.Source);
         using var fixture = new TestLibrary();
-        fixture.Write("Odd.md", $"---\nid: {Guid.NewGuid()}\n---\n# Odd\n\nA NUL \0 from an outside edit.\n");
+        var picture = new AssetMetadata(Guid.NewGuid(), "p.png", "image/png", 68, DateTimeOffset.UtcNow, new string('b', 64), ".png", true);
+        Guid odd = Guid.NewGuid(), mover = Guid.NewGuid();
+        fixture.Write("Odd.md", $"---\nid: {odd}\n---\n# Odd\n\nSee {AssetReferences.ForNote("Odd.md", picture)}\n");
+        fixture.Write("Mover.md", $"---\nid: {mover}\n---\n# Mover\n");
         var library = new LibraryStore(new LibraryPaths(fixture.Root));
+        await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), [picture]);
 
-        var run = await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []);
-        Assert.Equal(1, run.Inserted); // The other note still copies.
+        // An outside edit puts a NUL in Odd.md and moves it to Other.md, and Mover.md takes its old path.
+        File.Move(Path.Combine(fixture.Root, "Odd.md"), Path.Combine(fixture.Root, "Other.md"));
+        File.AppendAllText(Path.Combine(fixture.Root, "Other.md"), "A NUL \0 from an outside edit.\n");
+        File.Move(Path.Combine(fixture.Root, "Mover.md"), Path.Combine(fixture.Root, "Odd.md"));
+        library.Refresh();
+
+        var run = await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), [picture]);
+        Assert.Equal((1, 1), (run.Updated, run.Deleted)); // Mover moves into the freed path; the NUL note's copy goes.
+        Assert.Equal(0, run.AssetLinks);
         var check = await Compare(db, library);
         Assert.Equal(1, check.Different);
-        Assert.Contains(check.Examples, d => d.Where == "Odd.md" && d.What.Contains("NUL"));
+        Assert.Contains(check.Examples, d => d.Where == "Other.md" && d.What.Contains("NUL"));
+        check = await Compare(db, library, [picture]);
+        // Only the NUL note itself: its body, and its entry in the root listing. Nothing else is out of step.
+        Assert.Equal((1, 0, 1), (check.Missing, check.Extra, check.Different));
+        Assert.Contains(check.Examples, d => d is { Kind: "missing", What: "listing entry", Where: "Other.md" });
 
-        // And Slate itself refuses to write one.
+        // Slate itself refuses to save one, but still renames a note that already has one, without failing halfway.
         var note = library.Read(fixture.NoteId);
         Assert.Throws<InvalidDataException>(() => library.Update(note.Id, new(note.Markdown + "\0", note.Revision)));
+        library.Rename(new("Other.md", "Renamed"));
+        Assert.Equal("Renamed.md", library.Read(odd).Path);
     }
 
     [Fact]

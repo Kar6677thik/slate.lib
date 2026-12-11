@@ -27,6 +27,7 @@ public sealed partial class LibraryStore
             var source = string.IsNullOrWhiteSpace(request.InitialMarkdown)
                 ? $"---\nid: {id:D}\n---\n\n# {title}\n\n"
                 : PrepareInitialMarkdown(request.InitialMarkdown, id, relative);
+            RejectNul(source);
             NoteDocument.Parse(source, relative);
             WriteNew(destination, source);
             Register(relative, source);
@@ -139,6 +140,7 @@ public sealed partial class LibraryStore
                 throw new LibraryPreconditionException("The note revision is stale.");
             var bytes = Utf8.GetByteCount(request.Markdown);
             if (bytes > NoteDocument.MaxBytes) throw new InvalidDataException("Markdown note exceeds 2 MiB.");
+            RejectNul(request.Markdown);
             var parsed = NoteDocument.Parse(request.Markdown, relative);
             if (parsed.Id != id) throw new InvalidDataException("An update must preserve the note ID.");
             if (request.Markdown == current.Markdown) return current;
@@ -304,8 +306,10 @@ public sealed partial class LibraryStore
             throw new LibraryConflictException("The destination already exists.");
     }
 
-    // Every note write goes through WriteNew or AtomicReplace. A NUL character has no place in Markdown, and Postgres text
-    // can't hold one, so a note with one could never be copied to the database.
+    // A NUL character has no place in Markdown, and Postgres text can't hold one, so a note with one could never be copied
+    // to the database. New content is checked where it comes in (creating and saving notes; captures check their own
+    // text), before anything on disk changes. Moves and renames rewrite content that is already there, so they never
+    // fail on it halfway through.
     private static void RejectNul(string source)
     {
         if (source.Contains('\0')) throw new InvalidDataException("A note can't contain a NUL character.");
@@ -313,7 +317,6 @@ public sealed partial class LibraryStore
 
     private static void WriteNew(string destination, string source)
     {
-        RejectNul(source);
         using var stream = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         var bytes = Utf8.GetBytes(source);
         stream.Write(bytes);
@@ -322,7 +325,6 @@ public sealed partial class LibraryStore
 
     private static void AtomicReplace(string destination, string source)
     {
-        RejectNul(source);
         var temp = Path.Combine(Path.GetDirectoryName(destination)!, ".slate-tmp-" + Guid.NewGuid().ToString("N"));
         try
         {

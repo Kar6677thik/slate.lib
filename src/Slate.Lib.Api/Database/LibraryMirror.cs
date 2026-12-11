@@ -51,11 +51,12 @@ public static class LibraryMirror
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
             while (await reader.ReadAsync(cancellationToken)) stored[reader.GetGuid(0)] = (reader.GetString(1), reader.GetString(2), reader.GetString(3));
 
-        var ids = snapshot.Notes.Select(n => n.Id).ToArray();
+        // A note with a NUL character can't be stored (Postgres text has no NUL). It's left out of the copy entirely (an
+        // older copy of it is removed too, so it can't hold a path another note needs), and the check reports it, rather
+        // than stopping the whole copy. Slate refuses such notes when saving; only an outside edit makes one.
+        var ids = snapshot.Notes.Where(n => !HasNul(n)).Select(n => n.Id).ToArray();
         var deleted = await Execute(connection, transaction, "delete from items where kind = 'note' and not (id = any(@ids))", cancellationToken, ("ids", ids));
 
-        // A note with a NUL character can't be stored (Postgres text has no NUL). It's left out, and the check reports it,
-        // rather than stopping the whole copy. Slate refuses such notes when writing; only an outside edit makes one.
         var changed = snapshot.Notes.Where(n => !HasNul(n) && (!stored.TryGetValue(n.Id, out var s) || s.Path != n.Path || s.Title != n.Title || s.Hash != Hash(n.Source))).ToArray();
         // A note moving to a path another note is leaving (a swap, or a case-only rename) would trip the unique path index
         // mid-transaction, so movers step aside first.
@@ -239,7 +240,7 @@ public static class LibraryMirror
     private static List<(Guid Item, Guid Asset)> AssetLinks(LibrarySnapshot snapshot, IReadOnlyList<AssetMetadata> assets)
     {
         var known = assets.Select(a => a.Id).ToHashSet();
-        return [.. snapshot.Notes.SelectMany(n => AssetReferences.Extract(n.Path, n.Source).Where(known.Contains).Select(asset => (n.Id, asset)))];
+        return [.. snapshot.Notes.Where(n => !HasNul(n)).SelectMany(n => AssetReferences.Extract(n.Path, n.Source).Where(known.Contains).Select(asset => (n.Id, asset)))];
     }
 
     /// <summary>The front matter Slate reads, as JSON, plus the note's own created and updated times when it records them.</summary>
