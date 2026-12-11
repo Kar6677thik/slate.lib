@@ -17,6 +17,12 @@ public abstract class LibraryStoreContract
     /// <summary>A store serving the fixture's library, as it stands on disk when called.</summary>
     protected abstract ILibraryStore Open(TestLibrary fixture);
 
+    /// <summary>
+    /// Whether this store can follow <see cref="LibraryStore.PathComparison"/> here. The file store can't on a volume
+    /// whose own case rules differ from the platform's (a case-insensitive macOS volume answers wrong-case paths).
+    /// </summary>
+    protected virtual bool CaseFollowsPlatform(TestLibrary fixture) => true;
+
     private static string Note(Guid id, string heading, string body = "") => $"---\nid: {id}\n---\n# {heading}\n\n{body}";
 
     [Fact]
@@ -63,6 +69,7 @@ public abstract class LibraryStoreContract
     {
         using var fixture = new TestLibrary();
         var store = Open(fixture);
+        if (!CaseFollowsPlatform(fixture)) return;
         if (LibraryStore.PathComparison == StringComparison.Ordinal)
         {
             Assert.Throws<FileNotFoundException>(() => store.ReadPath("Science/Databases/note.md"));
@@ -334,4 +341,7 @@ public abstract class LibraryStoreContract
 public sealed class FileLibraryStoreContractTests : LibraryStoreContract
 {
     protected override ILibraryStore Open(TestLibrary fixture) => new LibraryStore(new LibraryPaths(fixture.Root));
+
+    protected override bool CaseFollowsPlatform(TestLibrary fixture) =>
+        Directory.Exists(Path.Combine(fixture.Root, "science")) == (LibraryStore.PathComparison == StringComparison.OrdinalIgnoreCase);
 }
