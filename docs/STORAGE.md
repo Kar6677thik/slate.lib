@@ -168,7 +168,6 @@ Minor findings from review, left for later. From step 9 on, every pull request i
   - The file store reads every note when the API starts, so a Markdown file it refuses (not UTF-8, say) stops startup whichever store serves. Slate only writes files it can read, so this needs an outside edit; letting the database serve regardless would be better.
   - Git records a fast-forward as done before the database import's marker is written; a crash between the two leaves the pulled change in the files and in Git, but not marked for import. The export check would then write the database's older note back over it (Git still has the pulled version).
 - **From #38 (share links, notifications and Git history):**
-  - If the Git history copy runs while the library has no Git repository (or no commit yet), it finds nothing and still records the copy as done, so the history is never copied later. It should only record a run that could read Git.
   - The folder-gone listeners that close a folder's links run after the folder change commits; if one throws, the request reports a failure for a change that was made.
   - The export check's rewrite of `shares.json` doesn't take the share store's lock, so a link created or closed during it can be missing from the file until the next check, and both writers use the same temporary file. The database is unaffected, and switching back rewrites the file from it first.
 
