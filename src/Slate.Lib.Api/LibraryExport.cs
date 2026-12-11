@@ -163,7 +163,16 @@ public sealed partial class LibraryStore
             // What's moved, and the folder it goes into, must be on disk too, or the files couldn't follow.
             if (from is not null && !Directory.Exists(paths.Resolve(from)) && !File.Exists(paths.Resolve(from))) throw new FileNotFoundException();
             if (!Directory.Exists(Path.GetDirectoryName(destination))) throw new DirectoryNotFoundException();
-            if (from is not null && SameNameOtherCase(from, to)) return;
+            if (from is not null && SameNameOtherCase(from, to))
+            {
+                // The item keeps its own name, but on a volume that minds case another entry may hold the new one.
+                var own = Path.GetFileName(paths.Resolve(from));
+                var name = Path.GetFileName(destination);
+                if (Directory.EnumerateFileSystemEntries(Path.GetDirectoryName(destination)!).Select(Path.GetFileName)
+                    .Any(entry => entry!.Equals(name, StringComparison.OrdinalIgnoreCase) && entry != own))
+                    throw new LibraryConflictException("The destination already exists.");
+                return;
+            }
             EnsureAvailable(destination);
         }
     }

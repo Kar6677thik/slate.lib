@@ -790,6 +790,24 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
     }
 
     [Fact]
+    public void ACaseOnlyBulkRenameIsRefusedIfTheNewNameIsTakenOnDisk()
+    {
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var (store, _, _) = OpenBoth(fixture);
+        var preview = store.PreviewBulk(new(Guid.NewGuid(), "rename", ["Science/Databases/Note.md"], NewName: "NOTE"));
+        var other = Path.Combine(fixture.Root, "Science", "Databases", "NOTE.md");
+        // Only a volume that minds case can hold both names; elsewhere there's nothing to test.
+        if (File.Exists(other)) return;
+        File.WriteAllText(other, "Not the note being renamed.");
+        Assert.Throws<LibraryConflictException>(() => store.ApplyBulk(new(preview.OperationId, preview.Fingerprint)));
+        Assert.Equal("Science/Databases/Note.md", store.Read(fixture.NoteId).Path);
+        Assert.Equal("prepared", store.BulkStatus(preview.OperationId).State);
+        Assert.Equal(0, store.ExportFailures);
+        Assert.Throws<LibraryConflictException>(() => store.PreviewBulk(new(Guid.NewGuid(), "rename", ["Science/Databases/Note.md"], NewName: "NOTE")));
+    }
+
+    [Fact]
     public void ABulkMoveWhoseLinkRepairWouldGrowANoteOverTheLimitIsRefusedAtThePreview()
     {
         if (Unavailable) return;
