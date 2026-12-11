@@ -425,4 +425,36 @@ public sealed class CutoverStoreContractTests : IDisposable
         Assert.Null(after.Shares.Open(folderToken, count: false));
         Assert.Equal(0, after.Notifications.Summary(null).Unread);
     }
+
+    [Fact]
+    public async Task ALibraryTheDatabaseAlreadyServedHasItsShareLinksCopiedInNotWiped()
+    {
+        if (TestDatabase.Server is null) return;
+        using var fixture = new TestLibrary();
+        var setup = Start(fixture);
+        var files = StateStores(setup, Boot(setup, "files"));
+        var (link, token) = files.Shares.Create(fixture.NoteId, new(7, "Kept"));
+        files.Notifications.NotesAdded(new NotificationActor(CommentAuthor.Agent, "Claude"), "mcp", [new LibraryStore(setup.Paths).Read(fixture.NoteId)]);
+
+        // The switch made by a build from before share links moved: nothing names their files.
+        var earlier = LibraryCutover.Decide("database", setup.Database, setup.Paths, new LibraryStore(setup.Paths, null, null, null, setup.Assets), setup.Assets, null,
+            NullLogger.Instance, TimeSpan.FromSeconds(5));
+        Assert.True(earlier.ServesDatabase, earlier.Detail);
+        Assert.Equal(0L, await setup.Db.ScalarAsync<long>("select count(*) from shares"));
+
+        // This build copies them in on its first start, rather than writing the empty tables over the files.
+        var serving = Boot(setup, "database");
+        Assert.True(serving.ServesDatabase, serving.Detail);
+        Assert.NotNull(serving.DatabaseShares);
+        Assert.Equal(1L, await setup.Db.ScalarAsync<long>("select count(*) from shares"));
+        Assert.Contains(link.Id.ToString(), File.ReadAllText(State(setup).Shares));
+        var during = StateStores(setup, serving);
+        Assert.NotNull(during.Shares.Open(token, count: false));
+        Assert.Single(during.Notifications.List(null, true, null, 0).Items);
+
+        // Later starts don't copy them again: the database holds them.
+        during.Shares.Revoke(link.Id);
+        var again = Boot(setup, "database");
+        Assert.Null(StateStores(setup, again).Shares.Open(token, count: false));
+    }
 }

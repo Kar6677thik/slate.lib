@@ -53,9 +53,9 @@ public static class GitHistoryImport
 
         var ids = byNote.Keys.ToArray();
         var copied = new HashSet<Guid>();
-        var earliest = new Dictionary<Guid, (long Revision, string Body)>();
+        var earliest = new Dictionary<Guid, (long Revision, string Body, DateTimeOffset SavedAt)>();
         await using (var command = new NpgsqlCommand("""
-            select item_id, bool_or(git_commit is not null), min(revision), (array_agg(body order by revision))[1]
+            select item_id, bool_or(git_commit is not null), min(revision), (array_agg(body order by revision))[1], (array_agg(saved_at order by revision))[1]
             from item_versions where item_id = any(@ids) group by item_id
             """, connection, transaction))
         {
@@ -65,7 +65,7 @@ public static class GitHistoryImport
             {
                 var id = reader.GetGuid(0);
                 if (reader.GetBoolean(1)) copied.Add(id);
-                earliest[id] = (reader.GetInt64(2), reader.GetString(3));
+                earliest[id] = (reader.GetInt64(2), reader.GetString(3), new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(4), DateTimeKind.Utc)));
             }
         }
 
@@ -78,9 +78,16 @@ public static class GitHistoryImport
             var versions = new List<GitFileVersion>();
             foreach (var version in all)
                 if (versions.Count == 0 || versions[^1].Source != version.Source || versions[^1].Path != version.Path) versions.Add(version);
-            // The database's first version is usually the last one Git saved: the copy took the note as Git had it.
-            var (firstRevision, firstBody) = earliest.TryGetValue(id, out var known) ? (known.Revision, (string?)known.Body) : (1L, null);
-            if (firstBody is not null && versions.Count > 0 && versions[^1].Source == firstBody) versions.RemoveAt(versions.Count - 1);
+            // Only what Git saved before the database's first version goes below it. That first version is the note as the
+            // copy took it, so it's usually one Git saved too: it and everything Git saved after it (the database has those
+            // as its own versions) are left out. Without such a match, the time of the database's first version decides.
+            var firstRevision = 1L;
+            if (earliest.TryGetValue(id, out var known))
+            {
+                firstRevision = known.Revision;
+                var same = versions.FindLastIndex(version => version.Source == known.Body);
+                versions = same >= 0 ? versions[..same] : [.. versions.Where(version => version.At < known.SavedAt)];
+            }
             if (versions.Count == 0) continue;
             notes++;
             var revision = firstRevision - versions.Count;

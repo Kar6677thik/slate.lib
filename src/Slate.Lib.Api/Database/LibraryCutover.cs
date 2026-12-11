@@ -175,7 +175,7 @@ public static class LibraryCutover
             store.SharesInDatabase = true;
             store.SharesClosed = () =>
             {
-                try { shares.VerifyFile(); }
+                try { shares?.VerifyFile(); }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { } // The export check tries again.
             };
         }
@@ -199,6 +199,33 @@ public static class LibraryCutover
 
         if (wanted == LibraryServing.Database && stored == LibraryServing.Database)
         {
+            // A library the database served before share links and the feed moved has them only in their files: they're
+            // copied in once, before anything compares the two (which would write the empty tables over the files).
+            string? stateProblem = null;
+            if (state is not null)
+            {
+                try
+                {
+                    if (!StateMoved(source, files.LibraryId))
+                    {
+                        stateProblem = MoveState(state, shares!, notifications!);
+                        if (stateProblem is null) MarkStateMoved(source, files.LibraryId);
+                    }
+                }
+                catch (Exception exception) when (Unchecked(exception) || exception is System.Text.Json.JsonException)
+                {
+                    stateProblem = exception.Message;
+                }
+                if (stateProblem is not null)
+                {
+                    // Their files keep serving them until a later start can copy them in.
+                    logger.LogCritical("Share links and notifications couldn't be copied into the database, so their files keep them: {Reason}", stateProblem);
+                    shares = null;
+                    notifications = null;
+                    store.SharesInDatabase = false;
+                    store.SharesClosed = null;
+                }
+            }
             // The library is served whatever the check finds; a file it can't read only stops the check until it's fixed.
             try
             {
@@ -241,6 +268,7 @@ public static class LibraryCutover
                     logger.LogCritical("{Reason}", reason);
                     return ServeFiles(reason);
                 }
+                if (state is not null) MarkStateMoved(source, files.LibraryId);
                 // The copies were just compared and match, so neither store has anything still to write to the files.
                 store.Verified();
                 databaseComments.Verified();
@@ -303,6 +331,22 @@ public static class LibraryCutover
     /// </summary>
     internal static (ExportCheck Notes, ExportCheck Comments)? CheckFiles(LibraryStore files, FileImport import, DatabaseLibraryStore store, DatabaseCommentFiles comments, ILogger logger) =>
         files.WithWriterLock<(ExportCheck, ExportCheck)?>(() => import.Settle(logger) ? (store.VerifyExport(), comments.VerifyFiles()) : null);
+
+    private static bool StateMoved(NpgsqlDataSource source, Guid libraryId)
+    {
+        using var connection = source.OpenConnection();
+        using var command = new NpgsqlCommand("select state_moved_at is not null from library where id = @id", connection);
+        command.Parameters.AddWithValue("id", libraryId);
+        return command.ExecuteScalar() is true;
+    }
+
+    private static void MarkStateMoved(NpgsqlDataSource source, Guid libraryId)
+    {
+        using var connection = source.OpenConnection();
+        using var command = new NpgsqlCommand("update library set state_moved_at = now() where id = @id", connection);
+        command.Parameters.AddWithValue("id", libraryId);
+        command.ExecuteNonQuery();
+    }
 
     // Copies the share links and the feed into the database, then reads them back: null if they match the files, or why not.
     private static string? MoveState(ServerStateFiles state, DatabaseShareFile shares, DatabaseNotificationFile notifications)

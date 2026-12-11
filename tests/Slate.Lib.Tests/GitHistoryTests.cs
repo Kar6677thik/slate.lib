@@ -69,6 +69,32 @@ public sealed class GitHistoryStoreContractTests
     }
 
     [Fact]
+    public async Task VersionsGitSavedAfterTheDatabasesFirstAreLeftToTheDatabase()
+    {
+        if (TestDatabase.Server is null) return;
+        await using var db = await TestDatabase.CreateAsync();
+        await DatabaseMigrator.MigrateAsync(db.Source);
+        using var fixture = new TestLibrary();
+        var git = Git(fixture);
+        await git.InitializeAsync();
+        var library = new LibraryStore(new LibraryPaths(fixture.Root), null, git);
+        var original = library.Read(fixture.NoteId);
+        var first = library.Update(original.Id, new(original.Markdown + "\nfirst edit", original.Revision));
+        await git.FlushAsync(library);
+        // The copy starts here, then both go on recording the next save.
+        await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []);
+        var second = library.Update(original.Id, new(first.Markdown + "\nsecond edit", first.Revision));
+        await git.FlushAsync(library);
+        await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []);
+
+        var result = await GitHistoryImport.ImportAsync(db.Source, library.LibraryId, git);
+        Assert.True(result.Ran);
+        var bodies = (await db.ScalarAsync<string[]>($"select array_agg(body order by revision) from item_versions where item_id = '{original.Id}'"))!;
+        Assert.Equal([original.Markdown, first.Markdown, second.Markdown], bodies);
+        Assert.Equal(["git", "mirror", "mirror"], (await db.ScalarAsync<string[]>($"select array_agg(saved_by order by revision) from item_versions where item_id = '{original.Id}'"))!);
+    }
+
+    [Fact]
     public async Task PastTheLimitTheNewestVersionsAreKept()
     {
         if (TestDatabase.Server is null) return;
