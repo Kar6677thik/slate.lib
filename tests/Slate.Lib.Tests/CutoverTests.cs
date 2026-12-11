@@ -37,7 +37,14 @@ public sealed class CutoverStoreContractTests : IDisposable
     // A fresh start of the API: a new file store over the library as it is on disk, and the decision.
     private static LibraryServing Boot(Setup setup, string wanted) =>
         LibraryCutover.Decide(wanted, setup.Database, setup.Paths, new LibraryStore(setup.Paths, null, null, null, setup.Assets), setup.Assets, null,
-            NullLogger.Instance, TimeSpan.FromSeconds(5));
+            NullLogger.Instance, TimeSpan.FromSeconds(5), State(setup));
+
+    private static ServerStateFiles State(Setup setup) =>
+        new(Path.Combine(setup.Fixture.DerivedRoot, "state", "shares.json"), Path.Combine(setup.Fixture.DerivedRoot, "state", "notifications.json"));
+
+    // The share link and feed stores the API would make for this start.
+    private static (NoteShareStore Shares, NotificationStore Notifications) StateStores(Setup setup, LibraryServing serving) =>
+        (new NoteShareStore(State(setup).Shares, null, serving.DatabaseShares), new NotificationStore(State(setup).Notifications, null, serving.DatabaseNotifications));
 
     private static string Disk(Setup setup, string relative) => Path.Combine(setup.Fixture.Root, relative);
 
@@ -375,5 +382,47 @@ public sealed class CutoverStoreContractTests : IDisposable
         var later = LibraryCutover.Decide("files", unreachable, setup.Paths, new LibraryStore(setup.Paths, null, null, null, setup.Assets), setup.Assets, null,
             NullLogger.Instance, TimeSpan.FromSeconds(2));
         Assert.False(later.ServesDatabase);
+    }
+
+    [Fact]
+    public async Task ShareLinksAndNotificationsMoveWithTheLibraryAndAFolderChangeClosesItsLinksInItsTransaction()
+    {
+        if (TestDatabase.Server is null) return;
+        using var fixture = new TestLibrary();
+        var setup = Start(fixture);
+        var before = StateStores(setup, Boot(setup, "files"));
+        var (noteLink, _) = before.Shares.Create(fixture.NoteId, new(7, "Before"));
+        var (folderLink, folderToken) = before.Shares.CreateForFolder("Science", new("Science", true, null, null));
+        var actor = new NotificationActor(CommentAuthor.Agent, "Claude");
+        before.Notifications.NotesAdded(actor, "mcp", [new LibraryStore(setup.Paths).Read(fixture.NoteId)]);
+
+        var serving = Boot(setup, "database");
+        Assert.True(serving.ServesDatabase, serving.Detail);
+        var during = StateStores(setup, serving);
+        Assert.Equal(new[] { folderLink.Id, noteLink.Id }.Order(), during.Shares.ListAll().Select(s => s.Id).Order());
+        Assert.Equal(2L, await setup.Db.ScalarAsync<long>("select count(*) from shares"));
+        Assert.Single(during.Notifications.List(null, true, null, 0).Items);
+
+        // Changes are kept in the database and written through to the files.
+        var (later, _) = during.Shares.Create(fixture.NoteId, new(null, "During"));
+        Assert.Equal(0, during.Notifications.MarkRead(null, new(All: true)).Unread);
+        Assert.Contains(later.Id.ToString(), File.ReadAllText(State(setup).Shares));
+
+        // A refused rename closes nothing; one that commits closes the folder's link in its own transaction.
+        serving.Library.CreateFolder(new("", "Taken"));
+        Assert.Throws<LibraryConflictException>(() => serving.Library.Rename(new("Science", "Taken")));
+        Assert.NotNull(during.Shares.Open(folderToken, count: false));
+        serving.Library.Rename(new("Science", "Physics"));
+        Assert.Null(during.Shares.Open(folderToken, count: false));
+        Assert.NotNull(await setup.Db.ScalarAsync<DateTime?>($"select revoked_at from shares where id = '{folderLink.Id}'"));
+        Assert.Contains("revokedAt", File.ReadAllText(State(setup).Shares));
+
+        // Switching back, the files hold all of it.
+        var back = Boot(setup, "files");
+        Assert.False(back.ServesDatabase, back.Detail);
+        var after = StateStores(setup, back);
+        Assert.Equal(new[] { noteLink.Id, later.Id }.Order(), after.Shares.ListAll().Select(s => s.Id).Order());
+        Assert.Null(after.Shares.Open(folderToken, count: false));
+        Assert.Equal(0, after.Notifications.Summary(null).Unread);
     }
 }

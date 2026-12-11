@@ -32,7 +32,7 @@ public sealed record NoteShareListing(NoteShare Share, string Title, string Path
 /// recovered. Links are server state, not library content: they live beside the device file, outside the Git-synced
 /// library, so a link made on this server never travels to another clone.
 /// </summary>
-public sealed class NoteShareStore(string file, Func<DateTimeOffset>? now = null)
+public sealed class NoteShareStore(string file, Func<DateTimeOffset>? now = null, IShareFile? storage = null)
 {
     public const int TokenLength = 43;
     public const int MaxActivePerNote = 20;
@@ -41,9 +41,11 @@ public sealed class NoteShareStore(string file, Func<DateTimeOffset>? now = null
     public const int MaxLabelLength = 80;
     private static readonly int[] AllowedDays = [1, 7, 30];
     private static readonly TimeSpan KeepClosed = TimeSpan.FromDays(30);
-    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
     private readonly string file = Path.GetFullPath(file);
-    private readonly Func<DateTimeOffset> now = now ?? (() => DateTimeOffset.UtcNow);
+    // Where the links are kept: their file (the default), or the database (step 10 of docs/STORAGE.md), which writes each
+    // change through to the file. Times are kept to the microsecond, which is what the database keeps.
+    private readonly IShareFile storage = storage ?? new ShareFile(file);
+    private readonly Func<DateTimeOffset> now = () => Microseconds((now ?? (() => DateTimeOffset.UtcNow))());
     private readonly Lock gate = new();
     // Links a sweep decided to close but couldn't write down (the share file wasn't writable). They read as closed from then
     // on, and the next write that succeeds records them, so a folder that comes back at the old path never reopens them.
@@ -52,24 +54,19 @@ public sealed class NoteShareStore(string file, Func<DateTimeOffset>? now = null
     private readonly HashSet<Guid> closing = [];
     private string ClosingFile => file + ".closing";
 
-    // Folder links were added without a schema bump. A folder link is written without a noteId at all (never "noteId": null,
-    // which the older build's non-nullable Guid would refuse, and with it the whole file), so an older build reads it as a
-    // link to the empty note id, which opens nothing.
-    private sealed record Stored(Guid Id, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? NoteId, string? Label, string TokenHash, DateTimeOffset CreatedAt, DateTimeOffset? ExpiresAt,
-        DateTimeOffset? RevokedAt, int Opens, DateTimeOffset? LastOpenedAt, string? Folder = null, bool IncludeSubfolders = false);
-    private sealed record Document(int SchemaVersion, IReadOnlyList<Stored> Shares);
+    internal static DateTimeOffset Microseconds(DateTimeOffset value) { var utc = value.ToUniversalTime(); return utc.AddTicks(-(utc.UtcTicks % 10)); }
 
     public (NoteShare Share, string Token) Create(Guid noteId, CreateNoteShareRequest request) =>
         Add(request.ExpiresInDays, request.Label, s => s.NoteId == noteId, MaxActivePerNote, "A note",
-            (at, hash, label, expires) => new Stored(Guid.NewGuid(), noteId, label, hash, at, expires, null, 0, null));
+            (at, hash, label, expires) => new StoredShare(Guid.NewGuid(), noteId, label, hash, at, expires, null, 0, null));
 
     /// <summary>A link to a folder, given as a library path the caller has checked exists.</summary>
     public (NoteShare Share, string Token) CreateForFolder(string folder, CreateFolderShareRequest request) =>
         Add(request.ExpiresInDays, request.Label, s => SameFolder(s.Folder, folder), MaxActivePerFolder, "A folder",
-            (at, hash, label, expires) => new Stored(Guid.NewGuid(), null, label, hash, at, expires, null, 0, null, folder, request.IncludeSubfolders));
+            (at, hash, label, expires) => new StoredShare(Guid.NewGuid(), null, label, hash, at, expires, null, 0, null, folder, request.IncludeSubfolders));
 
-    private (NoteShare Share, string Token) Add(int? expiresInDays, string? requestedLabel, Func<Stored, bool> sameTarget, int perTarget, string target,
-        Func<DateTimeOffset, string, string?, DateTimeOffset?, Stored> make)
+    private (NoteShare Share, string Token) Add(int? expiresInDays, string? requestedLabel, Func<StoredShare, bool> sameTarget, int perTarget, string target,
+        Func<DateTimeOffset, string, string?, DateTimeOffset?, StoredShare> make)
     {
         if (expiresInDays is { } days && !AllowedDays.Contains(days))
             throw new ArgumentException("A link expires after 1, 7 or 30 days, or never.");
@@ -125,7 +122,7 @@ public sealed class NoteShareStore(string file, Func<DateTimeOffset>? now = null
     /// <summary>Stops any link, to a note or a folder, at once. False when there is no such active link.</summary>
     public bool Revoke(Guid shareId) => RevokeWhere(shareId, _ => true);
 
-    private bool RevokeWhere(Guid shareId, Func<Stored, bool> owned)
+    private bool RevokeWhere(Guid shareId, Func<StoredShare, bool> owned)
     {
         lock (gate)
         {
@@ -197,13 +194,13 @@ public sealed class NoteShareStore(string file, Func<DateTimeOffset>? now = null
     public static bool IsWellFormed(string? token) =>
         token is { Length: TokenLength } && token.All(c => c is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= '0' and <= '9' or '-' or '_');
 
-    private static bool Works(Stored share, DateTimeOffset at) => share.RevokedAt is null && (share.ExpiresAt is null || share.ExpiresAt > at);
+    private static bool Works(StoredShare share, DateTimeOffset at) => share.RevokedAt is null && (share.ExpiresAt is null || share.ExpiresAt > at);
 
     /// <summary>Closed links are kept a month (so a revoked link's history is not lost at once), then dropped.</summary>
-    private static IEnumerable<Stored> Pruned(IEnumerable<Stored> shares, DateTimeOffset at) =>
+    private static IEnumerable<StoredShare> Pruned(IEnumerable<StoredShare> shares, DateTimeOffset at) =>
         shares.Where(s => Works(s, at) || (s.RevokedAt ?? s.ExpiresAt ?? at) > at - KeepClosed);
 
-    private static NoteShare View(Stored s) => new(s.Id, s.NoteId, s.Label, s.CreatedAt, s.ExpiresAt, s.Opens, s.LastOpenedAt, s.Folder, s.IncludeSubfolders);
+    private static NoteShare View(StoredShare s) => new(s.Id, s.NoteId, s.Label, s.CreatedAt, s.ExpiresAt, s.Opens, s.LastOpenedAt, s.Folder, s.IncludeSubfolders);
 
     // Library paths are matched without regard to case, like the library itself.
     private static bool SameFolder(string? a, string? b) => a is not null && b is not null && string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
@@ -215,10 +212,9 @@ public sealed class NoteShareStore(string file, Func<DateTimeOffset>? now = null
 
     private static string Base64Url(byte[] bytes) => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
-    private Document Load()
+    private ShareDocument Load()
     {
-        if (!File.Exists(file)) return new(1, []);
-        var document = JsonSerializer.Deserialize<Document>(File.ReadAllText(file), Json);
+        var document = storage.Read() ?? new(1, []);
         if (document is not { SchemaVersion: 1, Shares: not null }) throw new InvalidDataException("The share link file has an unsupported schema.");
         if (File.Exists(ClosingFile))
             foreach (var line in File.ReadAllLines(ClosingFile))
@@ -229,16 +225,49 @@ public sealed class NoteShareStore(string file, Func<DateTimeOffset>? now = null
     }
 
     // Every document written came from Load, so a write that succeeds has recorded every pending closure.
-    private void Write(Document document)
+    private void Write(ShareDocument document)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-        var temporary = file + ".tmp";
-        File.WriteAllText(temporary, JsonSerializer.Serialize(document, Json));
-        File.Move(temporary, file, overwrite: true);
+        storage.Write(document);
         closing.Clear();
         // The share file now holds every closure the side file lists, so a side file that can't be removed yet is harmless:
         // the next load folds it in again and the next write tries again.
         try { File.Delete(ClosingFile); }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+    }
+}
+
+// Folder links were added without a schema bump. A folder link is written without a noteId at all (never "noteId": null,
+// which the older build's non-nullable Guid would refuse, and with it the whole file), so an older build reads it as a
+// link to the empty note id, which opens nothing.
+/// <summary>A link as it's kept: with the hash of its token, never the token.</summary>
+public sealed record StoredShare(Guid Id, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? NoteId, string? Label, string TokenHash, DateTimeOffset CreatedAt,
+    DateTimeOffset? ExpiresAt, DateTimeOffset? RevokedAt, int Opens, DateTimeOffset? LastOpenedAt, string? Folder = null, bool IncludeSubfolders = false);
+
+/// <summary>Every link the server keeps, open and recently closed: the share link file's contents.</summary>
+public sealed record ShareDocument(int SchemaVersion, IReadOnlyList<StoredShare> Shares);
+
+/// <summary>Where the share links are kept, as one document: in their file, or in the database.</summary>
+public interface IShareFile
+{
+    /// <summary>The links, or null when none were ever kept.</summary>
+    ShareDocument? Read();
+
+    void Write(ShareDocument document);
+}
+
+/// <summary>The share link file, beside the device file, outside the library.</summary>
+public sealed class ShareFile(string file) : IShareFile
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
+    private readonly string file = Path.GetFullPath(file);
+
+    public ShareDocument? Read() => File.Exists(file) ? JsonSerializer.Deserialize<ShareDocument>(File.ReadAllText(file), Json) : null;
+
+    public void Write(ShareDocument document)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        var temporary = file + ".tmp";
+        File.WriteAllText(temporary, JsonSerializer.Serialize(document, Json));
+        File.Move(temporary, file, overwrite: true);
     }
 }

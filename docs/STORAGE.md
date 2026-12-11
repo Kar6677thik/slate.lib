@@ -44,7 +44,7 @@ While the Markdown library is still the source of truth, the API keeps a copy of
 - **Notes with a NUL character.** Postgres text can't hold NUL, so a note with one (only an outside edit can make one; Slate refuses to save it) is left out of the copy and reported. While it's left out, its row in the copy is gone (its `item_versions` rows stay); once the NUL is removed, the next run copies it again, numbering on from its earlier versions. Until cutover, Git holds every note's real history, and the copy's `item_versions` only record the changes the mirror saw. Restoring an older version that has one drops the NUL. A YAML escape that decodes to NUL (`title: "E\0x"`) is different: Slate drops the NUL when it reads the front matter, so the title is `Ex` everywhere (and a value that was only NULs counts as absent), and the note is copied like any other.
 - **Failure reasons.** `mirror.detail` shows a reason as is only when it is one of the mirror's own (a different library, an incomplete reread). Any other failure shows a general message, and the details, which can name server paths, go to the server log.
 - **Turning it off.** Set `Database__Mirror=false`. The copy stays in the database, unused.
-- **Not yet copied.** Share links, notifications and devices still live in their files. Share links and notifications move in step 10; devices stay in their file.
+- **Not copied.** Share links and notifications move into the database at the switch (step 10), not before. Devices stay in their file, so authentication never depends on the database.
 
 ## The cutover (phase 3, planned)
 
@@ -74,7 +74,7 @@ The work lands in small pull requests, each safe to deploy alone:
 7. The export check: it compares the files with the database and rewrites any that differ (done). See "The export check" below.
 8. Comments in the database, written through to their files (migration 0005) (done). See "Comments" below.
 9. The switch itself, with the checks above and switching back (done). Then production switches. See "The switch" below.
-10. Shares and notifications.
+10. Share links and notifications in the database, written through to their files; a folder change closes its links in its own transaction (migration 0006) (done). See "Share links and notifications" below.
 11. Git history into `item_versions`.
 
 ### Database writes (step 5)
@@ -104,7 +104,7 @@ The database store creates, saves, captures, renames, moves, copies and deletes 
 - **What a delete takes.** A bulk delete takes a folder only if its directory holds nothing but the notes the database put there and `.gitkeep` markers. Another file, a hidden file or folder, a link, or a note only on disk was never shown to whoever reviewed the delete, and Git doesn't keep the other files, so it's refused at the preview and again at apply, before any share link closes. The file store refuses the same.
 - **Where the two stores differ.** As for single changes, the database holds only notes and folders, so a folder with other files in it still moves whole (nothing is lost), and a copy takes only its notes and folders, where the file store refuses both.
 - **Folders on disk.** Before any share link closes, a folder that moves or goes (in a bulk operation or a single rename, move or delete) must hold on disk exactly the notes the database has there, each at its place. A folder that moves must also have none of them missing (the move carries only what's on disk), and any other file it carries along must still be a path the library accepts at its new place, such as within the 220-character limit. Otherwise it's refused and nothing changes, rather than committed and then refused by the export or left unreadable.
-- **Share links and the database.** A share link closes before the database change commits, so a database failure after that point leaves the link closed though nothing moved. Closing links in the same transaction as the change comes with step 10, when shares move into the database.
+- **Share links and the database.** While the files serve, a share link closes before the change, so a failure after that leaves the link closed though nothing moved. Once the database serves, links close in the change's own transaction (step 10).
 - **What's reported.** The notes a change made, which notifications list, are read from the database (`NotesAt`), so they're what was committed.
 - **Size.** A link repair that would take a note over 2 MiB is refused at the preview, like any other save that would.
 - **Case.** A bulk rename may change only the case of a name, on any platform, as in the file store.
@@ -136,6 +136,13 @@ The database store creates, saves, captures, renames, moves, copies and deletes 
 - **Status.** `store` carries the startup export check's result from the start. A problem that stopped a check (an import still waiting, a file that couldn't be read) is cleared by the next check that runs; a refused switch is reported until the next start.
 - **Unreadable files.** A file the export check can't read (one the library's own checks refuse) stops the check until it's fixed; the library is still served, and `store.detail` says what stopped it. Switching back is refused while that's so.
 
+### Share links and notifications (step 10)
+
+- **Where they're kept.** `NoteShareStore` and `NotificationStore` decide what each change does; where they're kept is behind `IShareFile` and `INotificationFile`. While the files serve, that's `shares.json` and `notifications.json` in the server state directory, as before. While the database serves, it's `shares` (one row a link, with its folder and whether subfolders count, migration 0006) and `notifications` (each notification's whole record in `payload`), and every change is written through to the files, so switching back loses nothing. A failed write to a file is counted, and the export check rewrites it.
+- **The first switch** copies both files into the database (with any link a folder change closed whose closing only reached the side file), reads them back and requires a match, or the files go on serving.
+- **Folder changes close their links in the same transaction.** While the database serves, a folder that's renamed, moved or deleted (alone or in a bulk operation) closes its share links in the change's own transaction. A change that fails closes nothing, and one that commits leaves no moment when an old link opens the folder's new place. Listeners hear once it commits. A link closed in the database stays closed, even when a write that read it earlier arrives later.
+- **Time.** Share link times are kept to the microsecond, as the database keeps them.
+
 ### Follow-up list
 
 Minor findings from review, left for later. From step 9 on, every pull request is reviewed in full again.
@@ -162,7 +169,7 @@ Minor findings from review, left for later. From step 9 on, every pull request i
 - If the database's schema is newer than the build, the API refuses to touch it (`Incompatible`). This stops an old image from running against a newer schema after a rollback.
 - Never edit a migration that has shipped. Add a new one instead.
 
-## Schema (migrations 0001 to 0005)
+## Schema (migrations 0001 to 0006)
 
 - **`items`** holds every library entry. `kind` is `note`, `image`, `file`, `table` or `sheet`. Other columns:
   - `path` is unique, ignoring case. `folder` is generated from `path`.
@@ -175,7 +182,7 @@ Minor findings from review, left for later. From step 9 on, every pull request i
 - **`library.store`** says which store serves the library: `files` (the default; the database holds a checked copy) or `database` (after the cutover, with `cutover_at`). While it's `database`, the copy from the files refuses to run.
 - **`folders`** holds folder paths, including empty folders. A check rejects leading, trailing or doubled slashes.
 - **`comment_threads`** and **`comments`** hold review comments. A comment's author is a `user` or an `agent`. Migration 0005 adds each thread's and comment's `position` (their order in the note's comment file) and a linked note's `linked_title` and `linked_path`.
-- **`shares`** holds share links. Only a hash of each token is stored.
+- **`shares`** holds share links. Only a hash of each token is stored. Since migration 0006 a link opens a note (`item_id`) or a folder (`folder`, with `include_subfolders`), and a closed link keeps `revoked_at`.
 - **`notifications`**, **`devices`**, **`assets`** and **`item_assets`** move the remaining file-based state into the database.
 - **`bulk_operations`** (migration 0004) holds each bulk operation the database store prepared: the preview, the plan applying it carries out, and whether it's `prepared` or `committed`.
 
