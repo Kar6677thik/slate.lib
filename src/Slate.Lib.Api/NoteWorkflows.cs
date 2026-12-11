@@ -81,6 +81,39 @@ internal static class NoteWorkflows
         return store.Update(id, new(preview.ProposedMarkdown, preview.Revision));
     });
 
+    /// <summary>
+    /// The link repairs a move needs: each note outside the move that links by path to a note that moves, with those links
+    /// pointed at the new place. Links by id or title still resolve after a move, so they're left alone.
+    /// </summary>
+    public static IReadOnlyList<NoteTextPreview> IncomingRepairs(IEnumerable<(Guid Id, string Path)> notes, Func<Guid, LibraryNote> read,
+        IReadOnlyDictionary<string, string> moved, LinkIndex resolver)
+    {
+        var candidates = notes.Where(x => moved.ContainsKey(x.Path)).SelectMany(x => resolver.Read(x.Id).Backlinks).Select(x => x.SourceId).Distinct().ToArray();
+        var previews = new List<NoteTextPreview>();
+        long bytes = 0;
+        foreach (var id in candidates)
+        {
+            var note = read(id);
+            if (moved.ContainsKey(note.Path)) continue;
+            var parsed = NoteDocument.Parse(note.Markdown, note.Path);
+            var changes = new List<LinkReplacement>();
+            foreach (var link in resolver.Read(id).Outgoing)
+            {
+                if (link.TargetId is not { } targetId || link.TargetPath is not { } oldPath || !moved.TryGetValue(oldPath, out var newPath)) continue;
+                string replacement;
+                if (link.Kind == "markdown") replacement = PortableNoteLinks.RelativeUrl(note.Path, newPath, link.Target.Contains('#') ? link.Target[(link.Target.IndexOf('#') + 1)..] : null);
+                else if (link.Target.Equals(oldPath, StringComparison.OrdinalIgnoreCase)) replacement = "[[id:" + targetId + (link.Heading is null ? "" : "#" + link.Heading) + "|" + (link.Label ?? link.Target).Replace("]", "", StringComparison.Ordinal) + "]]";
+                else continue; // UUID/title links survive the move without a repair.
+                changes.Add(new(parsed.HeaderEnd + link.Start, link.Length, link.Raw, replacement, targetId, newPath));
+            }
+            if (changes.Count == 0) continue;
+            bytes += Encoding.UTF8.GetByteCount(note.Markdown) * 2L;
+            if (previews.Count >= 100 || bytes > 16 * 1024 * 1024 || changes.Count > 5000) throw new ArgumentException("This move affects too many incoming links. Split the selection into smaller moves.");
+            previews.Add(TextPreview(note, changes));
+        }
+        return previews;
+    }
+
     /// <summary>A note with replacements made, checked to still hold the text each replaces and to still parse.</summary>
     public static NoteTextPreview TextPreview(LibraryNote note, IReadOnlyList<LinkReplacement> replacements)
     {

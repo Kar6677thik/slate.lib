@@ -10,10 +10,10 @@ namespace Slate.Lib.Api.Database;
 /// are created, saved, renamed, moved, copied and deleted there, each change in one transaction that also records the
 /// note's new version, and each is then written through to the Markdown files (<see cref="LibraryStore.Export"/>), so Git,
 /// search and links follow; those reads still come from the file store. Replay and the note workflows run the file
-/// store's own code (<see cref="NoteWorkflows"/>) against this store, and an attachment is cleaned up here. Bulk operations
-/// still go through the file store and call <c>afterWrite</c> so the database catches up, until they move too; so does
-/// a refresh after the files change outside Slate (a Git pull). Every answer has to match the file store's, which the
-/// contract suite (LibraryStoreContract) and the mirror's read check enforce.
+/// store's own code (<see cref="NoteWorkflows"/>) against this store; bulk operations and attachment cleanup are made here.
+/// A refresh after the files change outside Slate (a Git pull) still goes through the file store and calls
+/// <c>afterWrite</c> so the database catches up. Every answer has to match the file store's, which the contract suite
+/// (LibraryStoreContract) and the mirror's read check enforce.
 /// </summary>
 public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths paths, LibraryStore files, Action afterWrite, AssetStore? assets = null) : ILibraryStore
 {
@@ -142,17 +142,13 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     public SearchPage SmartView(string view, int page, int pageSize) => files.SmartView(view, page, pageSize);
     public NoteLinks Links(Guid id) => files.Links(id);
     public LinkIssuePage LinkIssues(int page) => files.LinkIssues(page);
-    public BulkPreview PreviewBulk(BulkOperationRequest request) => files.PreviewBulk(request);
-    public BulkOperationResult BulkStatus(Guid operationId) => files.BulkStatus(operationId);
-    public string BulkOperationKind(Guid operationId) => files.BulkOperationKind(operationId);
     public AssetPage ListAssets(int page, bool unreferenced) => files.ListAssets(page, unreferenced);
     public AssetReferencePage AssetNotes(Guid id, int page) => files.AssetNotes(id, page);
     public T WithWriterLock<T>(Func<T> action) => files.WithWriterLock(action);
 
-    // Still made by the file store; the copy catches up after each one, even one that failed partway. A refresh is the
-    // files changing outside Slate (a Git pull or restore), so it goes this way until Git writes to the database.
+    // The files changing outside Slate (a Git pull or restore): the file store rereads them and the copy catches up, even
+    // after a refresh that failed partway, until Git writes to the database.
     public void Refresh() => Delegate(() => { files.Refresh(); return 0; });
-    public BulkOperationResult ApplyBulk(BulkApplyRequest request) => Delegate(() => files.ApplyBulk(request));
     public void RefreshAfterGitImport(IReadOnlyList<string> changedPaths) => Delegate(() => { files.RefreshAfterGitImport(changedPaths); return 0; });
 
     private T Delegate<T>(Func<T> change)
@@ -464,6 +460,252 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         return (note, changes);
     });
 
+    // Bulk operations. The preview reads the selection in one transaction and works out everything applying it will write:
+    // each note's new path and Markdown (links rewritten, a new id for a copy), recorded in bulk_operations with the
+    // preview. Applying checks nothing changed since (every note's revision, every folder's contents) and makes the whole
+    // change in one transaction, which also marks the operation done, so it happens once and entirely or not at all; the
+    // file store needs a journal and a rollback for that. Then it's written through to the files.
+
+    private static readonly System.Text.Json.JsonSerializerOptions BulkJson = new(System.Text.Json.JsonSerializerDefaults.Web);
+    private sealed record BulkRoot(string Path, string? Target, bool IsDirectory, IReadOnlyList<string> Folders, IReadOnlyList<Guid> Notes);
+    private sealed record BulkNote(Guid Id, string Path, string Revision, string? Target, Guid? CopyId, string? Markdown);
+    private sealed record BulkPlan(IReadOnlyList<BulkRoot> Roots, IReadOnlyList<BulkNote> Notes);
+    private sealed record BulkRecord(BulkPreview Preview, BulkPlan Plan, string State);
+
+    public BulkPreview PreviewBulk(BulkOperationRequest request) => Change(tx =>
+    {
+        var operation = request.Operation;
+        if (request.OperationId == Guid.Empty || operation is not ("move" or "copy" or "duplicate" or "delete" or "rename") || request.Paths.Count is < 1 or > 500)
+            throw new ArgumentException("Select between one and 500 items and a supported operation.");
+        if (operation == "rename" && (request.Paths.Count != 1 || string.IsNullOrWhiteSpace(request.NewName))) throw new ArgumentException("Rename one item at a time with a new name.");
+        if (tx.Bulk(request.OperationId) is not null || files.HasBulkOperation(request.OperationId)) throw new LibraryConflictException("That operation ID has already been used.");
+        var requested = request.Paths.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var found = requested.ToDictionary(path => path, path => Existing(tx, path), StringComparer.OrdinalIgnoreCase);
+        // Selecting a folder selects everything in it; nothing is changed twice.
+        var roots = requested.Where(path => !requested.Any(parent => parent != path && path.StartsWith(parent + "/", StringComparison.OrdinalIgnoreCase))).ToArray();
+        string? destination = null;
+        if (operation is "move" or "copy")
+        {
+            paths.Resolve(request.DestinationFolderPath, true);
+            destination = tx.StoredFolder(request.DestinationFolderPath) ?? throw new DirectoryNotFoundException();
+        }
+
+        var items = new List<BulkItem>();
+        var planRoots = new List<BulkRoot>();
+        var selected = new List<(LibraryNote Note, string? Target, bool Alias)>();
+        var targets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var moved = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var copies = new Dictionary<Guid, Guid>();
+        long bytes = 0;
+        foreach (var root in roots)
+        {
+            var item = found[root];
+            var (folder, storedFolder) = operation is "duplicate" or "rename" ? (Parent(root), Parent(item.Path)) : (request.DestinationFolderPath, destination);
+            if (item.IsDirectory && operation != "delete" && LibraryStore.IsSameOrDescendant(folder, root))
+                throw new ArgumentException("A folder cannot be dropped into itself or a descendant.");
+            string? target = null, stored = null;
+            if (operation != "delete")
+            {
+                var name = Path.GetFileName(item.Path);
+                if (operation == "rename")
+                {
+                    name = request.NewName!.Trim();
+                    if (!item.IsDirectory && !name.EndsWith(".md", StringComparison.OrdinalIgnoreCase)) name += ".md";
+                    paths.ValidateName(name);
+                    if (Join(folder, name) == root) throw new ArgumentException("Choose a different name.");
+                }
+                if (operation == "duplicate" || (operation == "copy" && tx.Taken(Join(storedFolder!, name))))
+                    name = BulkCopyName(tx, storedFolder!, name, item.IsDirectory, targets);
+                target = Join(folder, name);
+                stored = Join(storedFolder!, name);
+                paths.Resolve(target);
+                // Renaming to a name that differs only in case keeps the item's own name.
+                var sameName = operation == "rename" && stored.Equals(item.Path, StringComparison.OrdinalIgnoreCase);
+                if (!sameName) tx.EnsureAvailable(stored);
+                files.EnsureFreeOnDisk(operation is "copy" or "duplicate" ? null : item.Path, stored);
+                if (!targets.Add(stored)) throw new LibraryConflictException("Selected items have colliding destination names.");
+            }
+            items.Add(new(root, target, item.IsDirectory));
+            var folders = item.IsDirectory ? tx.FoldersFrom(item.Path) : [];
+            var notes = item.IsDirectory ? tx.NotesUnder(item.Path) : [item.Note!];
+            if (stored is not null) foreach (var path in folders) paths.Resolve(stored + path[item.Path.Length..]);
+            foreach (var note in notes)
+            {
+                bytes += Utf8.GetByteCount(note.Markdown);
+                if (bytes > 64L * 1024 * 1024 || selected.Count >= 5000) throw new ArgumentException("Split this selection into batches of at most 5,000 files and 64 MiB.");
+                var noteTarget = stored is null ? null : stored + note.Path[item.Path.Length..];
+                if (noteTarget is not null)
+                {
+                    paths.Resolve(noteTarget);
+                    moved.Add(note.Path, noteTarget);
+                }
+                if (operation is "copy" or "duplicate") copies.Add(note.Id, Guid.NewGuid());
+                selected.Add((note, noteTarget, operation == "rename" && !item.IsDirectory));
+            }
+            planRoots.Add(new(item.Path, stored, item.IsDirectory, folders, [.. notes.Select(note => note.Id)]));
+        }
+
+        // Links between the notes selected follow them (to the copies, for a copy), as the file store rewrites them.
+        var all = tx.AllNotes();
+        var links = new LinkIndex();
+        links.Reconcile(all);
+        var planNotes = selected.Select(entry =>
+        {
+            if (entry.Target is not { } target) return new BulkNote(entry.Note.Id, entry.Note.Path, entry.Note.Revision, null, null, null);
+            var markdown = PortableNoteLinks.Rewrite(entry.Note.Markdown, entry.Note.Path, target, moved, copies.Count == 0 ? null : copies, links.Read(entry.Note.Id).Outgoing);
+            Guid? copyId = copies.TryGetValue(entry.Note.Id, out var id) ? id : null;
+            if (copyId is { } newId) markdown = NoteDocument.ReplaceId(markdown, newId);
+            if (entry.Alias) markdown = NoteDocument.AddAlias(markdown, Path.GetFileNameWithoutExtension(entry.Note.Path));
+            NoteDocument.Parse(markdown, target);
+            CheckSize(markdown);
+            return new BulkNote(entry.Note.Id, entry.Note.Path, entry.Note.Revision, target, copyId, markdown);
+        }).ToArray();
+        var byId = all.ToDictionary(note => note.Id);
+        var repairs = operation is "move" or "rename" ? NoteWorkflows.IncomingRepairs(all.Select(note => (note.Id, note.Path)), id => byId[id], moved, links) : [];
+        var fingerprint = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { items, notes = planNotes, repairs }, BulkJson)));
+        var preview = new BulkPreview(request.OperationId, operation, items, planNotes.Length, fingerprint, repairs);
+        tx.Execute("insert into bulk_operations (id, operation, state, preview, plan) values (@id, @operation, 'prepared', @preview::jsonb, @plan::jsonb)",
+            ("id", request.OperationId), ("operation", operation), ("preview", System.Text.Json.JsonSerializer.Serialize(preview, BulkJson)),
+            ("plan", System.Text.Json.JsonSerializer.Serialize(new BulkPlan(planRoots, planNotes), BulkJson)));
+        return (preview, NoFiles);
+    });
+
+    public BulkOperationResult ApplyBulk(BulkApplyRequest request)
+    {
+        // As the file store does: pending edits reach Git first, so what's moved or deleted can be found in history there.
+        files.FlushHistory();
+        return files.WithWriterLock(() =>
+        {
+            // An operation the file store prepared (before the switch) stays the file store's: a retry of one it applied
+            // reports that; one it never applied has to be previewed again here.
+            if (BulkRecordOf(request.OperationId) is null)
+            {
+                if (!files.HasBulkOperation(request.OperationId)) throw new FileNotFoundException();
+                if (files.BulkStatus(request.OperationId).State == "completed") return files.ApplyBulk(request);
+                throw new LibraryConflictException("This operation is no longer pending. Preview the selection again.");
+            }
+            return Change(tx => ApplyBulk(tx, request));
+        });
+    }
+
+    private (BulkOperationResult, IReadOnlyList<FileChange>) ApplyBulk(Transaction tx, BulkApplyRequest request)
+    {
+        var record = tx.Bulk(request.OperationId) ?? throw new FileNotFoundException();
+        var (preview, plan) = (record.Preview, record.Plan);
+        if (preview.Fingerprint != request.Fingerprint) throw new LibraryPreconditionException("The operation preview changed.");
+        var result = new BulkOperationResult(request.OperationId, "completed", preview.Items, preview.NoteCount);
+        if (record.State == "committed") return (result, NoFiles);
+
+        var current = new Dictionary<Guid, LibraryNote>();
+        foreach (var note in plan.Notes)
+        {
+            var now = tx.NoteById(note.Id);
+            if (now is null || now.Path != note.Path || now.Revision != note.Revision) throw new LibraryPreconditionException("An item changed since the preview. Preview the selection again.");
+            current[note.Id] = now;
+        }
+        var rename = preview.Operation == "rename";
+        foreach (var root in plan.Roots)
+        {
+            if (root.IsDirectory && (!tx.FoldersFrom(root.Path).SequenceEqual(root.Folders) || !tx.NotesUnder(root.Path).Select(note => note.Id).Order().SequenceEqual(root.Notes.Order())))
+                throw new LibraryPreconditionException("The folder contents changed since the preview.");
+            if (root.Target is not { } target) continue;
+            if (!(rename && target.Equals(root.Path, StringComparison.OrdinalIgnoreCase))) tx.EnsureAvailable(target);
+            files.EnsureFreeOnDisk(preview.Operation is "copy" or "duplicate" ? null : root.Path, target);
+        }
+        var repairs = request.RepairIncoming ? preview.Repairs ?? [] : [];
+        foreach (var repair in repairs)
+            if (tx.NoteById(repair.Id)?.Revision != repair.Revision) throw new LibraryPreconditionException("An incoming-link source changed. Preview this move again.");
+        if (preview.Operation is "move" or "rename" or "delete")
+            foreach (var item in preview.Items) if (item.IsDirectory) files.AnnounceFolderGone(item.SourcePath);
+
+        var notes = plan.Notes.ToDictionary(note => note.Id);
+        var changes = new List<FileChange>();
+        foreach (var root in plan.Roots)
+        {
+            var under = root.Notes.Select(id => notes[id]).ToArray();
+            var holds = root.IsDirectory ? under.ToDictionary(note => note.Id, note => note.Path[root.Path.Length..]) : null;
+            switch (preview.Operation)
+            {
+                case "delete" when root.IsDirectory:
+                    tx.Execute("delete from items where starts_with(path, @prefix)", ("prefix", root.Path + "/"));
+                    tx.Execute("delete from folders where path = @path or starts_with(path, @prefix)", ("path", root.Path), ("prefix", root.Path + "/"));
+                    changes.Add(new FileChange.DeleteItem(root.Path, null, true, holds));
+                    break;
+                case "delete":
+                    tx.Execute("delete from items where id = @id", ("id", under[0].Id));
+                    changes.Add(new FileChange.DeleteItem(root.Path, under[0].Id, false));
+                    break;
+                case "move" or "rename" when root.IsDirectory:
+                    tx.Execute("update folders set path = @to || substr(path, length(@from) + 1) where path = @from or starts_with(path, @prefix)",
+                        ("to", root.Target!), ("from", root.Path), ("prefix", root.Path + "/"));
+                    changes.Add(new FileChange.MoveItem(root.Path, root.Target!, null, holds));
+                    foreach (var note in under)
+                    {
+                        tx.Save(note.Id, note.Target!, note.Markdown!);
+                        if (note.Markdown != current[note.Id].Markdown) changes.Add(new FileChange.WriteNote(note.Id, note.Target!, note.Markdown!));
+                    }
+                    break;
+                case "move" or "rename":
+                    tx.Save(under[0].Id, under[0].Target!, under[0].Markdown!);
+                    changes.AddRange(MoveNote(under[0].Id, root.Path, root.Target!, current[under[0].Id].Markdown, under[0].Markdown!));
+                    break;
+                default: // copy, duplicate
+                    foreach (var folder in root.Folders)
+                    {
+                        var copy = root.Target! + folder[root.Path.Length..];
+                        tx.AddFolder(copy);
+                        changes.Add(new FileChange.AddFolder(copy));
+                    }
+                    foreach (var note in under)
+                    {
+                        tx.Save(note.CopyId!.Value, note.Target!, note.Markdown!);
+                        changes.Add(new FileChange.WriteNote(note.CopyId.Value, note.Target!, note.Markdown!));
+                    }
+                    break;
+            }
+        }
+        foreach (var repair in repairs)
+        {
+            tx.Save(repair.Id, repair.Path, repair.ProposedMarkdown);
+            changes.Add(new FileChange.WriteNote(repair.Id, repair.Path, repair.ProposedMarkdown));
+        }
+        tx.Execute("update bulk_operations set state = 'committed', repair_incoming = @repair, updated_at = now() where id = @id",
+            ("id", request.OperationId), ("repair", request.RepairIncoming));
+        return (result, changes);
+    }
+
+    public BulkOperationResult BulkStatus(Guid operationId) => BulkRecordOf(operationId) is { } record
+        ? new(operationId, record.State == "committed" ? "completed" : record.State, record.Preview.Items, record.Preview.NoteCount)
+        : files.BulkStatus(operationId);
+
+    public string BulkOperationKind(Guid operationId) => BulkRecordOf(operationId)?.Preview.Operation ?? files.BulkOperationKind(operationId);
+
+    private BulkRecord? BulkRecordOf(Guid id)
+    {
+        using var command = Command("select preview::text, plan::text, state from bulk_operations where id = @id", ("id", id));
+        using var reader = command.ExecuteReader();
+        return reader.Read() ? ReadBulk(reader) : null;
+    }
+
+    private static BulkRecord ReadBulk(NpgsqlDataReader reader) => new(
+        System.Text.Json.JsonSerializer.Deserialize<BulkPreview>(reader.GetString(0), BulkJson)!,
+        System.Text.Json.JsonSerializer.Deserialize<BulkPlan>(reader.GetString(1), BulkJson)!,
+        reader.GetString(2));
+
+    private static string BulkCopyName(Transaction tx, string folder, string original, bool directory, HashSet<string> reserved)
+    {
+        var extension = directory ? "" : Path.GetExtension(original);
+        var stem = directory ? original : Path.GetFileNameWithoutExtension(original);
+        for (var number = 1; number < 10000; number++)
+        {
+            var candidate = stem + (number == 1 ? " copy" : $" copy {number}") + extension;
+            var path = Join(folder, candidate);
+            if (!reserved.Contains(path) && !tx.Taken(path)) return candidate;
+        }
+        throw new LibraryConflictException("No available copy name.");
+    }
+
     /// <summary>
     /// Runs one change in one transaction, under the file store's writer lock (so changes, reads of the files and the
     /// export stay in order) and the copy's advisory lock (so a copy from the files never interleaves with it), then
@@ -625,6 +867,9 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         public LibraryNote? NoteById(Guid id) => Notes("kind = 'note' and id = @id", ("id", id)).FirstOrDefault();
 
         public List<LibraryNote> AllNotes() => Notes("kind = 'note'");
+
+        public BulkRecord? Bulk(Guid id) =>
+            Rows("select preview::text, plan::text, state from bulk_operations where id = @id for update", ReadBulk, ("id", id)).FirstOrDefault();
 
         /// <summary>The notes anywhere under a folder.</summary>
         public List<LibraryNote> NotesUnder(string folder) => Notes("kind = 'note' and starts_with(path, @prefix) order by path", ("prefix", folder + "/"));

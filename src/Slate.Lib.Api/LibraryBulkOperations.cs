@@ -12,6 +12,9 @@ public sealed partial class LibraryStore
     private string OperationRoot => git?.OperationStatePath ?? Path.Combine(paths.Root, ".slate", "operations");
     private string OperationDirectory(Guid id) => Path.Combine(OperationRoot, id.ToString("D"));
 
+    /// <summary>Whether this store has a journal for the operation (prepared, applied or rolled back).</summary>
+    internal bool HasBulkOperation(Guid id) { lock (gate) return Directory.Exists(OperationDirectory(id)); }
+
     public BulkPreview PreviewBulk(BulkOperationRequest request)
     {
         lock (gate)

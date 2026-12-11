@@ -398,6 +398,115 @@ public abstract class LibraryStoreContract
     }
 
     [Fact]
+    public void ABulkCopyGivesNewIdsAndPointsLinksInsideItAtTheCopies()
+    {
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var store = Open(fixture);
+        store.CreateFolder(new("", "Project"));
+        store.CreateFolder(new("Project", "Parts"));
+        var b = store.CreateNote(new("Project/Parts", "B"));
+        var a = store.CreateNote(new("Project", "A", InitialMarkdown: $"See [[id:{b.Id}|B]] and [B](Parts/B.md) and [outside](../Science/Databases/Note.md)."));
+        var preview = store.PreviewBulk(new(Guid.NewGuid(), "copy", ["Project", "Project/A.md"], "Empty"));
+        // The note inside the selected folder isn't copied twice.
+        Assert.Equal((2, "Empty/Project"), (preview.NoteCount, Assert.Single(preview.Items).DestinationPath));
+        Assert.Equal(3, store.NoteCount);
+        store.ApplyBulk(new(preview.OperationId, preview.Fingerprint));
+
+        Assert.Equal(5, store.NoteCount);
+        var copyA = store.ReadPath("Empty/Project/A.md");
+        var copyB = store.ReadPath("Empty/Project/Parts/B.md");
+        Assert.NotEqual(a.Id, copyA.Id);
+        Assert.NotEqual(b.Id, copyB.Id);
+        Assert.Contains($"[[id:{copyB.Id}|B]]", copyA.Markdown);
+        Assert.Contains("[B](Parts/B.md)", copyA.Markdown);
+        Assert.Contains("[outside](../../Science/Databases/Note.md)", copyA.Markdown);
+        Assert.Equal(a, store.Read(a.Id));
+
+        // Copying again beside the copy names it as a single copy would.
+        var again = store.PreviewBulk(new(Guid.NewGuid(), "copy", ["Project"], "Empty"));
+        Assert.Equal("Empty/Project copy", Assert.Single(again.Items).DestinationPath);
+        var duplicate = store.PreviewBulk(new(Guid.NewGuid(), "duplicate", ["Project/A.md"]));
+        Assert.Equal("Project/A copy.md", Assert.Single(duplicate.Items).DestinationPath);
+        store.ApplyBulk(new(duplicate.OperationId, duplicate.Fingerprint));
+        Assert.NotEqual(a.Id, store.ReadPath("Project/A copy.md").Id);
+    }
+
+    [Fact]
+    public void ABulkRenameRemembersTheOldNameAndADeleteTakesEverythingSelected()
+    {
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var store = Open(fixture);
+        Assert.Throws<ArgumentException>(() => store.PreviewBulk(new(Guid.NewGuid(), "rename", ["Science/Databases/Note.md", "Empty"], NewName: "Two")));
+        Assert.Throws<ArgumentException>(() => store.PreviewBulk(new(Guid.NewGuid(), "rename", ["Science/Databases/Note.md"], NewName: "Note")));
+        var rename = store.PreviewBulk(new(Guid.NewGuid(), "rename", ["Science/Databases/Note.md"], NewName: "Renamed"));
+        store.ApplyBulk(new(rename.OperationId, rename.Fingerprint));
+        var renamed = store.Read(fixture.NoteId);
+        Assert.Equal("Science/Databases/Renamed.md", renamed.Path);
+        Assert.Contains("Note", NoteDocument.Parse(renamed.Markdown, renamed.Path).Aliases);
+
+        store.CreateFolder(new("", "Old"));
+        store.CreateFolder(new("Old", "Inner"));
+        store.CreateNote(new("Old/Inner", "Gone"));
+        var loose = store.CreateNote(new("Empty", "Loose"));
+        var delete = store.PreviewBulk(new(Guid.NewGuid(), "delete", ["Old", "Empty/Loose.md"]));
+        Assert.Equal(2, delete.NoteCount);
+        store.ApplyBulk(new(delete.OperationId, delete.Fingerprint));
+        Assert.False(store.FolderExists("Old"));
+        Assert.False(store.ContainsNote(loose.Id));
+        Assert.Equal(1, store.NoteCount);
+        Assert.Equal("delete", store.BulkOperationKind(delete.OperationId));
+    }
+
+    [Fact]
+    public void ABulkMoveCanRepairLinksToWhatMoved()
+    {
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var store = Open(fixture);
+        var source = store.CreateNote(new("Empty", "Source", InitialMarkdown: "Read [the note](../Science/Databases/Note.md)."));
+        var preview = store.PreviewBulk(new(Guid.NewGuid(), "move", ["Science/Databases/Note.md"], "Empty"));
+        var repair = Assert.Single(preview.Repairs!);
+        Assert.Equal(source.Id, repair.Id);
+        Assert.Contains("[the note](Note.md)", repair.ProposedMarkdown);
+        store.ApplyBulk(new(preview.OperationId, preview.Fingerprint, RepairIncoming: true));
+        Assert.Equal("Empty/Note.md", store.Read(fixture.NoteId).Path);
+        Assert.Equal(repair.ProposedMarkdown, store.Read(source.Id).Markdown);
+
+        // Without the repair, the move leaves the link as it was.
+        var back = store.PreviewBulk(new(Guid.NewGuid(), "move", ["Empty/Note.md"], "Science"));
+        Assert.Single(back.Repairs!);
+        store.ApplyBulk(new(back.OperationId, back.Fingerprint));
+        Assert.Equal(repair.ProposedMarkdown, store.Read(source.Id).Markdown);
+    }
+
+    [Fact]
+    public void ABulkChangeIsRefusedIfWhatItCoversChangedSinceThePreview()
+    {
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var store = Open(fixture);
+        store.CreateFolder(new("", "Project"));
+        var note = store.CreateNote(new("Project", "Plan"));
+        var preview = store.PreviewBulk(new(Guid.NewGuid(), "delete", ["Project"]));
+        store.Update(note.Id, new(note.Markdown + "Edited after the preview.\n", note.Revision));
+        Assert.Throws<LibraryPreconditionException>(() => store.ApplyBulk(new(preview.OperationId, preview.Fingerprint)));
+        Assert.True(store.ContainsNote(note.Id));
+        Assert.Equal("prepared", store.BulkStatus(preview.OperationId).State);
+
+        var move = store.PreviewBulk(new(Guid.NewGuid(), "move", ["Project"], "Empty"));
+        store.CreateNote(new("Project", "Added"));
+        Assert.Throws<LibraryPreconditionException>(() => store.ApplyBulk(new(move.OperationId, move.Fingerprint)));
+        Assert.True(store.FolderExists("Project"));
+
+        var copy = store.PreviewBulk(new(Guid.NewGuid(), "copy", ["Project/Plan.md"], "Empty"));
+        store.CreateNote(new("Empty", "Plan"));
+        Assert.Throws<LibraryConflictException>(() => store.ApplyBulk(new(copy.OperationId, copy.Fingerprint)));
+        Assert.Throws<FileNotFoundException>(() => store.ReadPath("Empty/Plan copy.md"));
+    }
+
+    [Fact]
     public void ADailyNoteIsMadeOnceADay()
     {
         if (Unavailable) return;
@@ -551,7 +660,7 @@ public sealed class FileLibraryStoreContractTests : LibraryStoreContract
 /// <summary>
 /// The contract, against the database store: each test's library is copied into a fresh database, which then serves it.
 /// Notes and folders change in the database and are written through to the files; what still goes through the file store
-/// (bulk operations, and a refresh from the files) is copied across after each change. Needs SLATE_TEST_POSTGRES, like
+/// (a refresh from the files) is copied across after each change. Needs SLATE_TEST_POSTGRES, like
 /// <see cref="DatabaseTests"/>.
 /// </summary>
 public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, IDisposable
@@ -603,6 +712,63 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
         // Every save is a version: created, saved, moved, renamed.
         Assert.Equal([1L, 2L, 3L, 4L], await db.ListAsync<long>($"select revision from item_versions where item_id = '{note.Id}' order by revision"));
         Assert.Equal("slate", await db.ScalarAsync<string>($"select saved_by from item_versions where item_id = '{note.Id}' and revision = 4"));
+    }
+
+    [Fact]
+    public async Task BulkChangesAreMadeInTheDatabaseAndWrittenThroughToTheFiles()
+    {
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var (store, files, db) = OpenBoth(fixture);
+        store.CreateFolder(new("", "Project"));
+        store.CreateFolder(new("Project", "Parts"));
+        var part = store.CreateNote(new("Project/Parts", "Part"));
+        var plan = store.CreateNote(new("Project", "Plan", InitialMarkdown: "[part](Parts/Part.md)"));
+        var outside = store.CreateNote(new("Empty", "Outside", InitialMarkdown: "[plan](../Project/Plan.md)"));
+        void Apply(string operation, string[] selection, string destination = "", string? name = null, bool repair = false)
+        {
+            var preview = store.PreviewBulk(new(Guid.NewGuid(), operation, selection, destination, name));
+            Assert.Equal("completed", store.ApplyBulk(new(preview.OperationId, preview.Fingerprint, repair)).State);
+        }
+        Apply("copy", ["Project"], "Empty");
+        Apply("move", ["Project"], "Science", repair: true);
+        Apply("rename", ["Science/Project/Plan.md"], name: "Roadmap", repair: true);
+        Apply("duplicate", ["Science/Project/Parts"]);
+        Apply("delete", ["Empty/Project/Parts", "Empty/Outside.md"]);
+
+        var snapshot = files.Snapshot();
+        var comparison = await LibraryMirror.CompareAsync(db.Source, snapshot, [], folder => ListAll(files, folder));
+        Assert.True(comparison.Matches, string.Join("; ", comparison.Examples.Select(e => $"{e.Kind} {e.What} {e.Where}")));
+        Assert.Equal(0, store.ExportFailures);
+        Assert.Equal(["Empty/Project/Plan.md", "Science/Databases/Note.md", "Science/Project/Parts copy/Part.md", "Science/Project/Parts/Part.md", "Science/Project/Roadmap.md"],
+            snapshot.Notes.Select(n => n.Path).Order(StringComparer.Ordinal));
+        Assert.Equal(["Science/Project", "Science/Project/Parts", "Science/Project/Parts copy"],
+            snapshot.Folders.Where(f => f.StartsWith("Science/Project", StringComparison.Ordinal)).Order(StringComparer.Ordinal));
+        Assert.False(store.ContainsNote(outside.Id));
+        Assert.Equal(plan.Id, store.ReadPath("Science/Project/Roadmap.md").Id);
+        Assert.Equal(part.Id, store.ReadPath("Science/Project/Parts/Part.md").Id);
+        // Every note the moves touched has a version for each: created, moved, renamed.
+        Assert.Equal([1L, 2L, 3L], await db.ListAsync<long>($"select revision from item_versions where item_id = '{plan.Id}' order by revision"));
+        Assert.Equal(5L, await db.ScalarAsync<long>("select count(*) from bulk_operations where state = 'committed'"));
+    }
+
+    [Fact]
+    public void ABulkOperationTheFileStorePreparedIsLeftToIt()
+    {
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var (store, files, _) = OpenBoth(fixture);
+        // Prepared and applied before the switch: a retry, or a status check, still gets the answer.
+        var applied = files.PreviewBulk(new(Guid.NewGuid(), "move", ["Science/Databases/Note.md"], "Empty"));
+        files.ApplyBulk(new(applied.OperationId, applied.Fingerprint));
+        Assert.Equal("completed", store.ApplyBulk(new(applied.OperationId, applied.Fingerprint)).State);
+        Assert.Equal(("completed", "move"), (store.BulkStatus(applied.OperationId).State, store.BulkOperationKind(applied.OperationId)));
+        // Prepared but never applied: it has to be previewed again, and its ID is taken.
+        var pending = files.PreviewBulk(new(Guid.NewGuid(), "delete", ["Empty"]));
+        Assert.Throws<LibraryConflictException>(() => store.ApplyBulk(new(pending.OperationId, pending.Fingerprint)));
+        Assert.Throws<LibraryConflictException>(() => store.PreviewBulk(new(pending.OperationId, "delete", ["Empty"])));
+        Assert.True(files.FolderExists("Empty"));
+        Assert.Throws<FileNotFoundException>(() => store.ApplyBulk(new(Guid.NewGuid(), "anything")));
     }
 
     [Fact]

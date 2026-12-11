@@ -69,7 +69,7 @@ The work lands in small pull requests, each safe to deploy alone:
 4. Database reads (`DatabaseLibraryStore`), compared against file reads in production after every copy, and passing the contract suite (done).
 5. Database writes, written through to the files (done). See "Database writes" below.
 6. Replay, the note workflows (answering a question, appending a capture, wiki export, link repair) and attachment cleanup (done). See "Workflows, replay and cleanup" below.
-   - 6b. Bulk operations (move, copy, duplicate, rename and delete of a selection), each applied in one transaction, with their plans kept in the database.
+   - 6b. Bulk operations (move, copy, duplicate, rename and delete of a selection), each applied in one transaction, with their plans kept in the database (migration 0004). See "Bulk operations" below.
 7. The export's verifier: it compares the files with the database every few seconds and rewrites any that differ.
 8. Comments.
 9. The switch itself, with the checks above and switching back. Then production switches.
@@ -87,13 +87,20 @@ The database store creates, saves, captures, renames, moves, copies and deletes 
 - **Deleted ids.** A deleted note's versions, comment threads and share links stay under its id, so creating a note with that id is refused, and so is a capture retried after its note was deleted. Recovering a deleted note (`Recover`, which Git restore's "recover" uses) may take it back, and the note's versions carry on from where they stopped.
 - **Attachments.** Uploads go to the asset store, not the database. When a saved note uses an attachment, its details are recorded in `assets` with the note's link, since after the switch no copy fills them in.
 - **Where the two stores differ.** The database holds only notes and folders. So a folder copies whole even when its directory holds other files (the file store refuses those), and the item count a folder delete reports counts only notes and folders. A delete still needs recursive confirmation when the folder's directory holds anything at all, and without it, the files are never deleted recursively.
-- **Not yet.** Bulk operations still go through the file store, and the database copies the result; they move in step 6b. So does a refresh after the files change outside Slate (a Git pull or restore), until Git writes to the database.
+- **Not yet.** A refresh after the files change outside Slate (a Git pull or restore) still goes through the file store, and the database copies the result, until Git writes to the database.
 
 ### Workflows, replay and cleanup (step 6)
 
 - **One copy of the workflows.** Answering a question, appending a capture, wiki export and link repair are written once (`NoteWorkflows`) against `ILibraryStore`. Each store runs that same code, reading and saving through itself under its writer lock, so the two make the same checks and the same change. The save is the store's ordinary save, so in the database it's a new version written through to the files.
 - **Replay** is the file store's code too, run against whichever store serves. Its receipts stay where they are, beside the operation journals in `.slate/operations/replay`, so work replayed before a switch (or before switching back) isn't done twice. Replaying the creation of a note that was deleted is refused in the database, as any new note with a deleted note's id is.
 - **Attachment cleanup** can't be undone, so the database store needs both sources to agree that no note uses the attachment: the file store's checks (every note file, and the attachment's age), then every note in the database. The attachment's row goes from `assets` in the same transaction as that last check, and the file after it, under the same writer lock. If removing the file fails or the process stops in between, the file is still there and still listed, so cleaning it up again finishes the job. A retry after the file is gone removes any row left too.
+
+### Bulk operations (step 6b)
+
+- **Preview.** The database store reads the selection in one transaction, makes the file store's checks (one to 500 items, a folder never into itself, no two items landing on one name, at most 5,000 notes and 64 MiB), and works out everything applying will write: each note's new path and Markdown, with links between the selected notes pointed at their new place (or, for a copy, at the copies, which get new ids), and the link repairs a move offers. That plan is stored in `bulk_operations` beside the preview, and the fingerprint covers both.
+- **Apply.** It checks that every note in the plan still has the revision it had, that each folder still holds the same folders and notes, and that every destination is still free, and it checks the repairs it was asked to make the same way. Then it makes the whole change and marks the operation committed in one transaction, so an operation happens once and entirely or not at all, and is written through to the files. The file store needs a journal and a rollback for the same guarantee; the database doesn't.
+- **Retries and status.** Applying a committed operation again reports it completed and changes nothing. An operation ID is used once, in either store. An operation the file store prepared before the switch stays the file store's: its status is still answered, and a retry of one it applied still reports completed, but one it never applied has to be previewed again.
+- **Where the two stores differ.** As for single changes, the database holds only notes and folders, so a folder with other files in it copies, moves and deletes whole, where the file store refuses it.
 
 ## Migrations
 
@@ -103,7 +110,7 @@ The database store creates, saves, captures, renames, moves, copies and deletes 
 - If the database's schema is newer than the build, the API refuses to touch it (`Incompatible`). This stops an old image from running against a newer schema after a rollback.
 - Never edit a migration that has shipped. Add a new one instead.
 
-## Schema (migrations 0001 to 0003)
+## Schema (migrations 0001 to 0004)
 
 - **`items`** holds every library entry. `kind` is `note`, `image`, `file`, `table` or `sheet`. Other columns:
   - `path` is unique, ignoring case. `folder` is generated from `path`.
@@ -118,6 +125,7 @@ The database store creates, saves, captures, renames, moves, copies and deletes 
 - **`comment_threads`** and **`comments`** hold review comments. A comment's author is a `user` or an `agent`.
 - **`shares`** holds share links. Only a hash of each token is stored.
 - **`notifications`**, **`devices`**, **`assets`** and **`item_assets`** move the remaining file-based state into the database.
+- **`bulk_operations`** (migration 0004) holds each bulk operation the database store prepared: the preview, the plan applying it carries out, and whether it's `prepared` or `committed`.
 
 ## Running the database tests
 
