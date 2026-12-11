@@ -50,6 +50,16 @@ public sealed class MirrorTests
         // The database's own folder listing: subfolders and notes only (ignore.txt is not a note), matched without regard to case.
         Assert.Equal(["Databases"], (await LibraryMirror.ListFolderAsync(db.Source, "science")).Select(e => e.Name));
 
+        // Listings come back in the library's own order (folders first, then names without regard to case), not the database's collation.
+        fixture.Write("Order/b.md", $"---\nid: {Guid.NewGuid()}\n---\n# b\n");
+        fixture.Write("Order/A.md", $"---\nid: {Guid.NewGuid()}\n---\n# A\n");
+        fixture.Write("Order/_c.md", $"---\nid: {Guid.NewGuid()}\n---\n# c\n");
+        fixture.Write("Order/Z/z.md", $"---\nid: {Guid.NewGuid()}\n---\n# z\n");
+        library.Refresh();
+        await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []);
+        Assert.Equal(ListAll(library, "Order").Select(e => e.Name), (await LibraryMirror.ListFolderAsync(db.Source, "Order")).Select(e => e.Name));
+        Assert.True((await Compare(db, library)).Matches);
+
         // Running again with nothing changed writes nothing.
         var again = await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []);
         Assert.Equal((0, 0, 0), (again.Inserted, again.Updated, again.Deleted));
@@ -173,5 +183,66 @@ public sealed class MirrorTests
         await using var reader = await command.ExecuteReaderAsync();
         while (await reader.ReadAsync()) folders.Add(reader.GetString(0));
         return [.. folders];
+    }
+
+    [Fact]
+    public async Task ANoteThePostgresCantHoldIsReportedWithoutStoppingTheCopy()
+    {
+        if (TestDatabase.Server is null) return;
+        await using var db = await TestDatabase.CreateAsync();
+        await DatabaseMigrator.MigrateAsync(db.Source);
+        using var fixture = new TestLibrary();
+        fixture.Write("Odd.md", $"---\nid: {Guid.NewGuid()}\n---\n# Odd\n\nA NUL \0 from an outside edit.\n");
+        var library = new LibraryStore(new LibraryPaths(fixture.Root));
+
+        var run = await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []);
+        Assert.Equal(1, run.Inserted); // The other note still copies.
+        var check = await Compare(db, library);
+        Assert.Equal(1, check.Different);
+        Assert.Contains(check.Examples, d => d.Where == "Odd.md" && d.What.Contains("NUL"));
+
+        // And Slate itself refuses to write one.
+        var note = library.Read(fixture.NoteId);
+        Assert.Throws<InvalidDataException>(() => library.Update(note.Id, new(note.Markdown + "\0", note.Revision)));
+    }
+
+    [Fact]
+    public async Task TheServiceCopiesAgainWhenOnlyAttachmentsChange()
+    {
+        if (TestDatabase.Server is null) return;
+        await using var db = await TestDatabase.CreateAsync();
+        using var fixture = new TestLibrary();
+        var library = new LibraryStore(new LibraryPaths(fixture.Root));
+        var assets = new AssetStore(Options.Create(new AssetOptions { RootPath = Path.Combine(fixture.DerivedRoot, "assets") }));
+        await using var database = new SlateDatabase(db.ConnectionString);
+        var startup = new DatabaseStartupService(database, NullLogger<DatabaseStartupService>.Instance);
+        await startup.StartAsync(CancellationToken.None);
+        await (startup.ExecuteTask ?? Task.CompletedTask);
+
+        var mirror = new LibraryMirrorService(database, library, assets, enabled: true, NullLogger<LibraryMirrorService>.Instance);
+        await mirror.StartAsync(CancellationToken.None);
+        try
+        {
+            await Until(() => mirror.Status.State == "InSync");
+            Assert.Equal(0, mirror.Status.LastRun!.Assets);
+            var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==");
+            await assets.UploadAsync(Guid.NewGuid(), "dot.png", "image/png", new MemoryStream(png), png.Length, null, CancellationToken.None);
+            await Until(() => mirror.Status is { State: "InSync", LastRun.Assets: 1 });
+            Assert.Equal(1L, await db.ScalarAsync<long>("select count(*) from assets"));
+
+            // A run asked for by hand with nothing changed returns the last result rather than starting over.
+            var before = mirror.Status.SyncedAt;
+            Assert.Equal(before, (await mirror.RunAsync(CancellationToken.None, manual: true)).SyncedAt);
+        }
+        finally { await mirror.StopAsync(CancellationToken.None); }
+    }
+
+    private static async Task Until(Func<bool> condition)
+    {
+        for (var waited = 0; !condition(); waited += 100)
+        {
+            if (waited > 15_000) throw new TimeoutException("The mirror didn't get there in time.");
+            await Task.Delay(100);
+        }
     }
 }

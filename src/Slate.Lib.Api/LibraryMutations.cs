@@ -304,8 +304,16 @@ public sealed partial class LibraryStore
             throw new LibraryConflictException("The destination already exists.");
     }
 
+    // Every note write goes through WriteNew or AtomicReplace. A NUL character has no place in Markdown, and Postgres text
+    // can't hold one, so a note with one could never be copied to the database.
+    private static void RejectNul(string source)
+    {
+        if (source.Contains('\0')) throw new InvalidDataException("A note can't contain a NUL character.");
+    }
+
     private static void WriteNew(string destination, string source)
     {
+        RejectNul(source);
         using var stream = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         var bytes = Utf8.GetBytes(source);
         stream.Write(bytes);
@@ -314,6 +322,7 @@ public sealed partial class LibraryStore
 
     private static void AtomicReplace(string destination, string source)
     {
+        RejectNul(source);
         var temp = Path.Combine(Path.GetDirectoryName(destination)!, ".slate-tmp-" + Guid.NewGuid().ToString("N"));
         try
         {

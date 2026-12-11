@@ -233,7 +233,7 @@ app.MapGet("/v1/database", (Slate.Lib.Api.Database.SlateDatabase database, Slate
 app.MapPost("/v1/database/mirror", async (Slate.Lib.Api.Database.SlateDatabase database, Slate.Lib.Api.Database.LibraryMirrorService mirror, CancellationToken cancellationToken) =>
     !mirror.Enabled || database.Status.State != "Ready"
         ? Results.Problem("The database copy is off or the database isn't ready.", statusCode: 409)
-        : Results.Ok(await mirror.RunAsync(cancellationToken)));
+        : Results.Ok(await mirror.RunAsync(cancellationToken, manual: true)));
 app.MapGet("/v1/status", (LibraryStore library, SearchIndex search, LinkIndex links, GitSyncService git, OperationalHealth health) =>
 {
     var backup = health.ReadBackupStatus();

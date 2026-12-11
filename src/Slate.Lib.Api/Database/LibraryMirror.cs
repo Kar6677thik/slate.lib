@@ -54,7 +54,9 @@ public static class LibraryMirror
         var ids = snapshot.Notes.Select(n => n.Id).ToArray();
         var deleted = await Execute(connection, transaction, "delete from items where kind = 'note' and not (id = any(@ids))", cancellationToken, ("ids", ids));
 
-        var changed = snapshot.Notes.Where(n => !stored.TryGetValue(n.Id, out var s) || s.Path != n.Path || s.Title != n.Title || s.Hash != Hash(n.Source)).ToArray();
+        // A note with a NUL character can't be stored (Postgres text has no NUL). It's left out, and the check reports it,
+        // rather than stopping the whole copy. Slate refuses such notes when writing; only an outside edit makes one.
+        var changed = snapshot.Notes.Where(n => !HasNul(n) && (!stored.TryGetValue(n.Id, out var s) || s.Path != n.Path || s.Title != n.Title || s.Hash != Hash(n.Source))).ToArray();
         // A note moving to a path another note is leaving (a swap, or a case-only rename) would trip the unique path index
         // mid-transaction, so movers step aside first.
         var moving = changed.Where(n => stored.TryGetValue(n.Id, out var s) && s.Path != n.Path).Select(n => n.Id).ToArray();
@@ -145,6 +147,7 @@ public static class LibraryMirror
             while (await reader.ReadAsync(cancellationToken)) stored[reader.GetGuid(0)] = (reader.GetString(1), reader.GetString(2), reader.GetString(3));
         foreach (var note in snapshot.Notes)
         {
+            if (HasNul(note)) { stored.Remove(note.Id); Note("different", "body (has a NUL character, which the database can't store)", note.Path); continue; }
             if (!stored.Remove(note.Id, out var copy)) { Note("missing", "note", note.Path); continue; }
             if (copy.Path != note.Path) Note("different", "path", note.Path);
             if (copy.Title != note.Title) Note("different", "title", note.Path);
@@ -158,6 +161,19 @@ public static class LibraryMirror
             while (await reader.ReadAsync(cancellationToken)) folders.Add(reader.GetString(0));
         foreach (var folder in snapshot.Folders) if (!folders.Remove(folder)) Note("missing", "folder", folder);
         foreach (var folder in folders) Note("extra", "folder", folder);
+
+        var catalog = assets.ToDictionary(a => a.Id);
+        await using (var command = new NpgsqlCommand("select id, original_filename, content_type, byte_size, sha256, extension, inline_image from assets", connection))
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                var id = reader.GetGuid(0);
+                if (!catalog.Remove(id, out var asset)) { Note("extra", "attachment", id.ToString()); continue; }
+                if (reader.GetString(1) != asset.OriginalFilename || reader.GetString(2) != asset.ContentType || reader.GetInt64(3) != asset.ByteSize
+                    || reader.GetString(4) != asset.Sha256 || reader.GetString(5) != asset.Extension || reader.GetBoolean(6) != asset.InlineImage)
+                    Note("different", "attachment", id.ToString());
+            }
+        foreach (var id in catalog.Keys) Note("missing", "attachment", id.ToString());
 
         var links = AssetLinks(snapshot, assets).ToHashSet();
         var paths = snapshot.Notes.ToDictionary(n => n.Id, n => n.Path);
@@ -174,7 +190,8 @@ public static class LibraryMirror
             IReadOnlyList<LibraryEntry> expected;
             try { expected = list(folder); }
             catch (Exception exception) when (exception is IOException or InvalidDataException or ArgumentException) { Note("different", "listing (" + exception.Message + ")", Where(folder)); continue; }
-            var actual = (await ListFolderAsync(connection, folder, cancellationToken)).ToDictionary(e => e.Path, StringComparer.Ordinal);
+            var ordered = await ListFolderAsync(connection, folder, cancellationToken);
+            var actual = ordered.ToDictionary(e => e.Path, StringComparer.Ordinal);
             foreach (var entry in expected)
             {
                 if (!actual.Remove(entry.Path, out var copy)) Note("missing", "listing entry", entry.Path);
@@ -182,12 +199,18 @@ public static class LibraryMirror
                     Note("different", "listing entry", entry.Path);
             }
             foreach (var path in actual.Keys) Note("extra", "listing entry", path);
+            // Pages are cut from this order, so it has to match too, not just the set of entries.
+            if (actual.Count == 0 && ordered.Count == expected.Count && !ordered.Select(e => e.Path).SequenceEqual(expected.Select(e => e.Path), StringComparer.Ordinal))
+                Note("different", "listing order", Where(folder));
         }
 
         return new(DateTimeOffset.UtcNow, snapshot.Notes.Count, snapshot.Folders.Count, listings, missing, extra, different, differences);
     }
 
-    /// <summary>A folder's subfolders, then its items, by name: the listing the database will serve after cutover.</summary>
+    /// <summary>
+    /// A folder's subfolders, then its items, each by name without regard to case: the listing the database will serve
+    /// after cutover, in the order the library's own listing (and its pages) use.
+    /// </summary>
     public static async Task<IReadOnlyList<MirrorEntry>> ListFolderAsync(NpgsqlDataSource source, string folder, CancellationToken cancellationToken = default)
     {
         await using var connection = await source.OpenConnectionAsync(cancellationToken);
@@ -203,13 +226,13 @@ public static class LibraryMirror
             where lower(case when strpos(path, '/') = 0 then '' else regexp_replace(path, '/[^/]*$', '') end) = lower(@folder)
             union all
             select regexp_replace(path, '^.*/', ''), path, false, id, title from items where lower(folder) = lower(@folder)
-            order by is_directory desc, name
             """, connection);
         command.Parameters.AddWithValue("folder", folder);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
             entries.Add(new(reader.GetString(0), reader.GetString(1), reader.GetBoolean(2), reader.IsDBNull(3) ? null : reader.GetGuid(3), reader.IsDBNull(4) ? null : reader.GetString(4)));
-        return entries;
+        // Sorted here rather than in SQL, whose order depends on the database's collation.
+        return [.. entries.OrderByDescending(e => e.IsDirectory).ThenBy(e => e.Name, StringComparer.OrdinalIgnoreCase)];
     }
 
     /// <summary>The links from notes to attachments the catalog still holds, as the library's own attachment index counts them.</summary>
@@ -237,6 +260,8 @@ public static class LibraryMirror
         return (JsonSerializer.Serialize(fields), createdAt, (parsed.Modified ?? parsed.Created ?? now).ToUniversalTime());
     }
 
+    private static bool HasNul(SnapshotNote note) => note.Source.Contains('\0') || note.Path.Contains('\0') || note.Title.Contains('\0');
+
     private static string Hash(string source) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(source))).ToLowerInvariant();
 
     private static string Where(string folder) => folder.Length == 0 ? "(library root)" : folder;
@@ -250,45 +275,73 @@ public static class LibraryMirror
 }
 
 /// <summary>
-/// Keeps the database copy in step with the library: once the database is ready, and again whenever the library
-/// changes (checked every two seconds), it copies the library, reads the copy back and records whether they match.
-/// Off when <c>Database:Mirror</c> is false. Nothing reads from the copy yet, so a failure here never affects notes.
+/// Keeps the database copy in step with the library: once the database is ready, and again whenever the library or the
+/// attachment catalog changes (checked every two seconds), it copies the library, reads the copy back and records
+/// whether they match. Off when <c>Database:Mirror</c> is false. Nothing reads from the copy yet, so a failure here never
+/// affects notes.
 /// </summary>
 public sealed class LibraryMirrorService(SlateDatabase database, LibraryStore library, AssetStore assets, bool enabled, ILogger<LibraryMirrorService> logger) : BackgroundService
 {
     private static readonly TimeSpan Poll = TimeSpan.FromSeconds(2);
+    // A run asked for by hand, with nothing changed since the last one finished, returns that result instead of copying
+    // and checking the whole library again.
+    private static readonly TimeSpan ManualCooldown = TimeSpan.FromSeconds(30);
     private readonly SemaphoreSlim running = new(1, 1);
     private readonly Lock gate = new();
     private MirrorStatus status = new(enabled && database.Configured ? "Waiting" : "Off", null, null, null, null,
         !database.Configured ? "The database is not configured." : enabled ? null : "Database:Mirror is false.");
-    private string? copied;
+    private (string Library, long Catalog)? copied;
+    private DateTimeOffset finishedAt;
 
     public MirrorStatus Status { get { lock (gate) return status; } }
     public bool Enabled => enabled && database.Configured;
 
-    /// <summary>Copies the library and compares the copy now, waiting for any run already under way.</summary>
-    public async Task<MirrorStatus> RunAsync(CancellationToken cancellationToken)
+    private (string Library, long Catalog) Current => (library.LibraryVersion, assets.CatalogVersion);
+
+    /// <summary>
+    /// Copies the library and compares the copy now, waiting for any run already under way. With <paramref name="manual"/>,
+    /// an unchanged library checked in the last 30 seconds just returns that result.
+    /// </summary>
+    public async Task<MirrorStatus> RunAsync(CancellationToken cancellationToken, bool manual = false)
     {
         if (database.Source is not { } source || !Enabled) return Status;
         await running.WaitAsync(cancellationToken);
         try
         {
+            if (manual && copied == Current && DateTimeOffset.UtcNow - finishedAt < ManualCooldown) return Status;
             var snapshot = library.Snapshot();
-            var catalog = assets.All();
+            var (catalog, catalogVersion) = assets.All();
+            copied = null; // Until this run finishes and checks out, the copy counts as stale.
             Set(Status with { State = "Syncing", Detail = null });
-            var run = await LibraryMirror.SyncAsync(source, snapshot, catalog, cancellationToken);
-            var comparison = await LibraryMirror.CompareAsync(source, snapshot, catalog, folder => ListAll(folder), cancellationToken);
-            if (library.LibraryVersion != snapshot.Version)
+            MirrorRun run;
+            MirrorComparison comparison;
+            try
+            {
+                run = await LibraryMirror.SyncAsync(source, snapshot, catalog, cancellationToken);
+                comparison = await LibraryMirror.CompareAsync(source, snapshot, catalog, folder => ListAll(folder), cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                Set(Status with { State = "Failed", Detail = "The last run was cancelled before it finished." });
+                throw;
+            }
+            catch (Exception exception)
+            {
+                Set(Status with { State = "Failed", Detail = exception.Message });
+                throw;
+            }
+            finishedAt = DateTimeOffset.UtcNow;
+            if (Current != (snapshot.Version, catalogVersion))
             {
                 // The library moved on while this ran, so the listings compared may be newer than the copy. Run again soon.
-                Set(new("Syncing", DateTimeOffset.UtcNow, snapshot.Version, run, Status.Comparison, "The library changed during the check; checking again."));
+                Set(new("Syncing", finishedAt, snapshot.Version, run, Status.Comparison, "The library changed during the check; checking again."));
                 return Status;
             }
-            copied = snapshot.Version;
+            copied = (snapshot.Version, catalogVersion);
             if (!comparison.Matches)
                 logger.LogWarning("The database copy differs from the library: {Missing} missing, {Extra} extra, {Different} different. First: {First}",
                     comparison.Missing, comparison.Extra, comparison.Different, comparison.Examples.FirstOrDefault());
-            Set(new(comparison.Matches ? "InSync" : "Different", DateTimeOffset.UtcNow, snapshot.Version, run, comparison, null));
+            Set(new(comparison.Matches ? "InSync" : "Different", finishedAt, snapshot.Version, run, comparison, null));
             return Status;
         }
         finally { running.Release(); }
@@ -304,7 +357,7 @@ public sealed class LibraryMirrorService(SlateDatabase database, LibraryStore li
             switch (database.Status.State)
             {
                 case "Ready":
-                    if (copied != library.LibraryVersion)
+                    if (copied != Current)
                         try
                         {
                             await RunAsync(stoppingToken);
@@ -313,7 +366,6 @@ public sealed class LibraryMirrorService(SlateDatabase database, LibraryStore li
                         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
                         catch (Exception exception)
                         {
-                            Set(Status with { State = "Failed", Detail = exception.Message });
                             logger.LogWarning("Copying the library to the database failed; retrying in {Delay}: {Reason}", backoff, exception.Message);
                             delay = backoff;
                             backoff = TimeSpan.FromSeconds(Math.Min(60, backoff.TotalSeconds * 2));

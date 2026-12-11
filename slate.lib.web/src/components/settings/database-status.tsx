@@ -31,10 +31,13 @@ export function describeDatabase(status: DatabaseStatus): { tone: "ok" | "warn" 
 export function DatabaseStatusPanel() {
   const api = useApi();
   const query = useQuery({ queryKey: ["database"], queryFn: ({ signal }) => api.database(signal), refetchInterval: 30_000 });
-  const line = query.data
-    ? describeDatabase(query.data)
-    : { tone: "muted" as const, text: query.error ? "Status unavailable." : "Checking…" };
-  const checked = query.data?.mirror?.comparison?.checkedAt;
+  // A failed refresh shows even when an older answer is cached, so a stale "matches" never stands in for a live one.
+  const line = query.error
+    ? { tone: "warn" as const, text: "Couldn't reach the server for the latest status." }
+    : query.data
+      ? describeDatabase(query.data)
+      : { tone: "muted" as const, text: "Checking…" };
+  const checked = query.error ? undefined : query.data?.mirror?.comparison?.checkedAt;
   return (
     <div className="database-status" data-tone={line.tone}>
       <span>Library database</span>
