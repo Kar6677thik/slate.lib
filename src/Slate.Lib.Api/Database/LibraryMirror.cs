@@ -53,7 +53,7 @@ public static class LibraryMirror
                 throw new MirrorRefusedException($"The database holds a different library ({other:D}), not this one ({snapshot.LibraryId:D}). Point Slate at an empty database or at this library's own; nothing was copied.");
         }
         // The library tells names apart the way .NET does when ignoring case; the database's unique indexes use its own
-        // lower(), which can treat two of those names as one (the Kelvin sign K and k, say). Such a pair would fail the copy
+        // lower(), which can treat two of those names as one (the theta symbol ϴ and θ, say). Such a pair would fail the copy
         // partway on every run with a bare constraint error, so it's found first and named.
         await using (var command = new NpgsqlCommand("""
             select string_agg(p, ' and ' order by p) from unnest(@notes) p group by lower(p) having count(*) > 1

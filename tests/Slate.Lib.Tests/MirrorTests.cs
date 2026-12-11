@@ -265,19 +265,22 @@ public sealed class MirrorTests
         if (TestDatabase.Server is null) return;
         await using var db = await TestDatabase.CreateAsync();
         await DatabaseMigrator.MigrateAsync(db.Source);
-        // Only meaningful where the database's lower() folds the Kelvin sign to k (any Unicode-aware locale does).
-        if (!await db.ScalarAsync<bool>("select lower(U&'\\212A') = 'k'")) return;
+        // The theta symbol ϴ (U+03F4) and θ: different names to .NET ignoring case (θ's capital is Θ, not ϴ), and both
+        // already in NFC, which the library requires, but one name to lower() in any Unicode-aware locale. Only meaningful
+        // where lower() does fold them (not the C locale).
+        if (!await db.ScalarAsync<bool>("select lower(U&'\\03F4') = U&'\\03B8'")) return;
         using var fixture = new TestLibrary();
         var library = new LibraryStore(new LibraryPaths(fixture.Root));
         await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []);
         var notes = await db.ScalarAsync<long>("select count(*) from items");
 
-        fixture.Write("k.md", $"---\nid: {Guid.NewGuid()}\n---\n# k\n");
-        fixture.Write("\u212A.md", $"---\nid: {Guid.NewGuid()}\n---\n# Kelvin\n");
+        fixture.Write("\u03B8.md", $"---\nid: {Guid.NewGuid()}\n---\n# theta\n");
+        fixture.Write("\u03F4.md", $"---\nid: {Guid.NewGuid()}\n---\n# theta symbol\n");
         library.Refresh();
-        Assert.Equal(2, library.Snapshot().Notes.Count(n => n.Path is "k.md" or "\u212A.md")); // two notes to the library
+        Assert.Equal(2, library.Snapshot().Notes.Count(n => n.Path is "\u03B8.md" or "\u03F4.md")); // two notes to the library
         var refused = await Assert.ThrowsAsync<MirrorRefusedException>(() => LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []));
-        Assert.Contains("k.md", refused.Message);
+        Assert.Contains("\u03B8.md", refused.Message);
+        Assert.Contains("\u03F4.md", refused.Message);
         Assert.Equal(notes, await db.ScalarAsync<long>("select count(*) from items"));
     }
 
