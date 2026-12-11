@@ -210,6 +210,9 @@ public static class LibraryCutover
                     logger.LogCritical("{Reason}", reason);
                     return ServeFiles(reason);
                 }
+                // The copies were just compared and match, so neither store has anything still to write to the files.
+                store.Verified();
+                databaseComments.Verified();
                 // Marked before the database records it, so a marker that can't be written leaves nothing switched.
                 MarkServes();
                 Record(source, files.LibraryId, LibraryServing.Database);

@@ -213,7 +213,7 @@ public sealed partial class GitSyncService
 
         var changed = await ChangedPathsAsync(local, remote, cancellationToken, "*.md");
         // The comment files too: while the database serves, the import leaves every path Git changed as Git has it.
-        var touched = await ChangedPathsAsync(local, remote, cancellationToken, "*.md", NoteCommentStore.RelativeDirectory + "/*.json");
+        var touched = await ChangedPathsAsync(local, remote, cancellationToken, "*.md", "*.gitkeep", NoteCommentStore.RelativeDirectory + "/*.json");
         await RunRequiredAsync(["update-ref", "refs/slate/import-safety", local], cancellationToken);
         WritePendingImport(new(local, remote));
         var merge = await RunAsync(["merge", "--ff-only", remoteRef], cancellationToken, allowFailure: true);

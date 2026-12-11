@@ -294,6 +294,41 @@ public sealed class CutoverStoreContractTests : IDisposable
     }
 
     [Fact]
+    public void AGitImportWaitingOverARestartStillWritesFirstWhatTheFilesMissed()
+    {
+        if (TestDatabase.Server is null) return;
+        using var fixture = new TestLibrary();
+        var setup = Start(fixture);
+        var serving = Boot(setup, "database");
+        var storage = serving.DatabaseComments!;
+        var comments = new NoteCommentStore(setup.Paths, serving.Library, null, storage);
+        var file = Disk(setup, $".slate/comments/{fixture.NoteId:D}.json");
+        Directory.CreateDirectory(file);
+        comments.Create(fixture.NoteId, new(new(CommentAnchor.Page), "Only in the database."));
+        // A folder whose write-through failed too: a file is in its way.
+        File.WriteAllText(Disk(setup, "Box"), "in the way");
+        try { serving.Library.CreateFolder(new("", "Box")); } catch (IOException) { }
+        Assert.True(serving.Library.FolderExists("Box"));
+
+        var other = serving.Library.CreateNote(new("Empty", "Other", InitialMarkdown: "# Other\n\nBefore.\n"));
+        File.WriteAllText(Disk(setup, "Empty/Other.md"), File.ReadAllText(Disk(setup, "Empty/Other.md")).Replace("Before.", "Pulled."));
+        Assert.Throws<LibraryConflictException>(() => serving.Library.RefreshAfterGitImport(["Empty/Other.md"]));
+        Assert.True(serving.Import!.Pending);
+
+        // The process stops; what's in the way goes. On the next start, which changes the files missed isn't known, so
+        // the waiting import checks them all and writes them before it takes Git's change in.
+        Directory.Delete(file);
+        File.Delete(Disk(setup, "Box"));
+        var restarted = Boot(setup, "database");
+        Assert.False(restarted.Import!.Pending);
+        Assert.Contains("Only in the database.", File.ReadAllText(file));
+        Assert.Equal("Only in the database.", restarted.DatabaseComments!.Load(fixture.NoteId).Threads.Single().Comments[0].Body);
+        Assert.True(Directory.Exists(Disk(setup, "Box")));
+        Assert.True(restarted.Library.FolderExists("Box"));
+        Assert.Contains("Pulled.", restarted.Library.Read(other.Id).Markdown);
+    }
+
+    [Fact]
     public void AGitImportTakesInTheCommentFilesGitChangedEvenWhileTheirWriteIsPending()
     {
         if (TestDatabase.Server is null) return;

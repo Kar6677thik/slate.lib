@@ -21,8 +21,9 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     private static readonly UTF8Encoding Utf8 = new(false, true);
     private static readonly IReadOnlyList<FileChange> NoFiles = [];
     private long exportFailures;
-    // A change reached the database but not the files, and no export check has caught them up since.
-    private volatile bool behind;
+    // A change reached the database but not the files, and no export check has caught them up since. Which changes
+    // those were isn't kept across a restart, so until the first full check the files count as behind.
+    private volatile bool behind = true;
 
     public Guid LibraryId => files.LibraryId;
     /// <summary>The comment storage serving beside this store; a refresh waits for its unwritten files too.</summary>
@@ -49,6 +50,9 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     /// the writer lock, so no change interleaves.
     /// </summary>
     public ExportCheck VerifyExport() => VerifyExport(null);
+
+    /// <summary>The files were found to hold what the database does (the first switch compares them), so none are behind.</summary>
+    internal void Verified() => behind = false;
 
     /// <param name="leave">Relative paths left as the files hold them: a Git import's changes, about to be taken in.</param>
     private ExportCheck VerifyExport(IReadOnlySet<string>? leave) => files.WithWriterLock(() =>
@@ -81,8 +85,9 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         foreach (var folder in folders.OrderBy(path => path.Count(c => c == '/')).ThenBy(path => path, StringComparer.Ordinal))
         {
             if (onDisk.Remove(folder)) { present.Add(folder); continue; }
-            // Before a Git import, folders are left as Git has them: one it removed mustn't come back with the import.
-            if (leave is not null) continue;
+            // Before a Git import, a folder Git emptied or removed is left as Git has it: it mustn't come back with the
+            // import. Any other folder the files are missing is one whose write-through failed, and is made.
+            if (leave is not null && leave.Any(path => path.StartsWith(folder + "/", StringComparison.Ordinal))) continue;
             // The same folder spelled another way, where the volume ignores case, can't be put right by making it again.
             if (Directory.Exists(paths.Resolve(folder))) { failed++; continue; }
             Repair(new FileChange.AddFolder(folder));
@@ -300,6 +305,8 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     /// Writes to the files what the database holds that they missed, except at the paths given; false if anything still
     /// couldn't be written. Folders are left as the files have them. Called by the import, under its locks.
     /// </summary>
+    /// After a restart nothing records which changes those were, so the whole library is checked (the files count as behind
+    /// until a full check has run).
     internal bool CatchUpBeforeImport(IReadOnlySet<string> leave)
     {
         var caughtUp = true;

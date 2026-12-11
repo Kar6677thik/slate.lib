@@ -22,8 +22,14 @@ public sealed class DatabaseCommentFiles(NpgsqlDataSource source, CommentFiles f
     // the export check looks here too, until it has rewritten the file.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, byte> unwritten = new();
 
-    /// <summary>Some comment change reached the database but not its file, and nothing has written it since.</summary>
-    public bool Behind => !unwritten.IsEmpty;
+    // Which files a change couldn't write isn't kept across a restart, so until a full check has run they're all suspect.
+    private volatile bool unverified = true;
+
+    /// <summary>Some comment change reached the database but not its file, and nothing has written it since (or no full check has run since startup).</summary>
+    public bool Behind => unverified || !unwritten.IsEmpty;
+
+    /// <summary>The comment files were found to hold what the database does (the first switch compares them).</summary>
+    internal void Verified() => unverified = false;
 
     /// <summary>
     /// Writes the comment files changes couldn't, from the database, except those <paramref name="leave"/> names (relative
@@ -33,6 +39,7 @@ public sealed class DatabaseCommentFiles(NpgsqlDataSource source, CommentFiles f
     {
         lock (writing)
         {
+            if (unverified) return VerifyFilesLocked(leave).Failed;
             var failed = 0;
             foreach (var id in unwritten.Keys.ToList())
             {
@@ -180,16 +187,24 @@ public sealed class DatabaseCommentFiles(NpgsqlDataSource source, CommentFiles f
     {
         // Held for the whole check, so a change saved meanwhile (and a write-through that fails) can't slip between
         // finding which notes to check and checking them, leaving a run that reports clean without having looked.
-        lock (writing) return VerifyFilesLocked();
+        lock (writing)
+        {
+            var check = VerifyFilesLocked(null);
+            if (check.Failed == 0) unverified = false;
+            return check;
+        }
     }
 
-    private ExportCheck VerifyFilesLocked()
+    // With leave, the files at those relative paths are skipped: an outside change to them is about to be taken in.
+    private ExportCheck VerifyFilesLocked(IReadOnlySet<string>? leave)
     {
         int checkedCount = 0, rewritten = 0, failed = 0;
         var extra = new List<string>();
         var ids = NoteIds().ToHashSet();
+        bool Left(Guid id) => leave?.Contains(NoteCommentStore.RelativeDirectory + "/" + id.ToString("D") + ".json") == true;
         foreach (var id in ids.Union(unwritten.Keys).ToList())
         {
+            if (Left(id)) continue;
             checkedCount++;
             lock (writing)
             {
@@ -207,7 +222,7 @@ public sealed class DatabaseCommentFiles(NpgsqlDataSource source, CommentFiles f
         }
         foreach (var id in files.NoteIds())
         {
-            if (ids.Contains(id) || !unwritten.IsEmpty && unwritten.ContainsKey(id)) continue;
+            if (ids.Contains(id) || !unwritten.IsEmpty && unwritten.ContainsKey(id) || Left(id)) continue;
             bool holds, readable = true;
             try { holds = files.Load(id).Threads.Count > 0; }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException) { holds = true; readable = false; }
