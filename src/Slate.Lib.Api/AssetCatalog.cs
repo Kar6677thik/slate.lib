@@ -8,6 +8,7 @@ public sealed partial class AssetStore
     private readonly Lock catalogGate = new();
     private readonly Dictionary<Guid, AssetMetadata> catalog = [];
     private AssetMetadata[]? catalogOrder;
+    private long catalogVersion;
     private string cleanup = "";
     private sealed record Removal(AssetMetadata Metadata, bool Complete);
     private void InitializeCatalog(string root)
@@ -35,6 +36,14 @@ public sealed partial class AssetStore
             return new(page, selected.Length, selected.Sum(x => x.ByteSize), selected.Skip(page * 20).Take(20).Select(x => new AssetListing(x, referenceCount(x.Id))).ToArray());
         }
     }
+    /// <summary>Every attachment's metadata, oldest first, with a number that changes whenever the catalog does.</summary>
+    public (IReadOnlyList<AssetMetadata> Assets, long Version) All()
+    {
+        lock (catalogGate) return ([.. catalog.Values.OrderBy(x => x.CreatedAt).ThenBy(x => x.Id)], catalogVersion);
+    }
+
+    /// <summary>Changes whenever an attachment is added to or removed from the catalog.</summary>
+    public long CatalogVersion { get { lock (catalogGate) return catalogVersion; } }
     public bool IsRemoved(Guid id)
     {
         var receipt = Path.Combine(cleanup, id + ".json"); if (!File.Exists(receipt)) return false;
@@ -52,7 +61,7 @@ public sealed partial class AssetStore
             AtomicJson.WriteAsync(receipt, new Removal(asset.Metadata, false), Json).GetAwaiter().GetResult();
             var bytes = new FileInfo(asset.Path).Length;
             File.Delete(asset.Path); // Only called after explicit preview and a full canonical-reference audit under the writer lock.
-            lock (catalogGate) { catalog.Remove(id); catalogOrder = null; }
+            lock (catalogGate) { catalog.Remove(id); catalogOrder = null; catalogVersion++; }
             AtomicJson.WriteAsync(receipt, new Removal(asset.Metadata, true), Json).GetAwaiter().GetResult();
             return new(id, bytes);
         }

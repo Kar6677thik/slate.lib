@@ -424,3 +424,24 @@ html .modal:has(.advanced-search) {
     overflow: visible;
   }
 }
+.database-status {
+  display: grid;
+  gap: 4px;
+}
+.database-status .fine-print {
+  margin: 0;
+}
+.database-status[data-tone="ok"] .fine-print::before,
+.database-status[data-tone="warn"] .fine-print::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  vertical-align: 1px;
+}
+.database-status[data-tone="warn"] .fine-print::before {
+  background: var(--danger);
+}

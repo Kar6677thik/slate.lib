@@ -165,8 +165,22 @@ public sealed class LibraryTests
     [InlineData("id: &anchor value\ntitle: *anchor")]
     [InlineData("id: one\nid: two")]
     [InlineData("title: [not, scalar]")]
+    [InlineData("id: \"\\0\"")]
     public void RejectsMalformedMetadata(string yaml) =>
         Assert.Throws<InvalidDataException>(() => NoteDocument.Parse($"---\n{yaml}\n---\n# Example", "Example.md"));
+
+    [Fact]
+    public void ParsedMetadataDropsNulsThatYamlEscapesDecodeTo()
+    {
+        var id = Guid.NewGuid();
+        var note = NoteDocument.Parse($"---\nid: {id}\ntitle: \"E\\0x\"\ntags: [\"a\\0b\", \"\\0\"]\naliases: \"c\\0\"\nstatus: \"\\0\"\n---\n# Heading", "Example.md");
+        Assert.Equal("Ex", note.Title);
+        Assert.Equal(["ab"], note.Tags); // a tag that was only a NUL is gone
+        Assert.Equal(["c"], note.Aliases);
+        Assert.Null(note.Status);
+        // A title that was only a NUL counts as absent, so the heading is used, as with no title at all.
+        Assert.Equal("Heading", NoteDocument.Parse($"---\nid: {id}\ntitle: \"\\0\"\n---\n# Heading", "Example.md").Title);
+    }
 
     [Fact]
     public void NormalizesWindowsEditorLineEndingsBeforeParsing()

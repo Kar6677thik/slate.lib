@@ -3,6 +3,7 @@ import { sharingAvailable } from "@/lib/server/shared-notes";
 export const dynamic = "force-dynamic";
 const allowedPaths = [
   /^v1\/status$/,
+  /^v1\/database$/,
   /^v1\/library$/,
   /^v1\/library\/(?:item|rename|move|copy|delete|refresh)$/,
   /^v1\/library\/bulk\/(?:preview|apply|[a-f0-9-]{36})$/,

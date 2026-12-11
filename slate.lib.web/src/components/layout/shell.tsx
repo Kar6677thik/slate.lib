@@ -1,4 +1,5 @@
 "use client";
+import { DatabaseStatusPanel } from "@/components/settings/database-status";
 import type { ReactNode } from "react";
 import { useEffect, useState } from "react";
 import dynamic from "next/dynamic";
@@ -540,6 +541,8 @@ export function Shell({
             </button>
           </div>
           {prefs.aiEnabled && <IntelligenceSettings />}
+          <h3 className="section-label">Storage</h3>
+          <DatabaseStatusPanel />
           {settingsExtra}
           <Button
             variant="outline"

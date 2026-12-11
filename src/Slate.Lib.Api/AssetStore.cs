@@ -87,7 +87,7 @@ public sealed partial class AssetStore
                 }
                 else File.Move(temporary, destination);
                 await AtomicJson.WriteAsync(MetadataPath(id), record, Json, token);
-                lock (catalogGate) { catalog[id] = record; catalogOrder = null; }
+                lock (catalogGate) { catalog[id] = record; catalogOrder = null; catalogVersion++; }
                 return record;
             }
             finally { gate.Release(); }

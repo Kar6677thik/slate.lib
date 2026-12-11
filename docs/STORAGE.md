@@ -24,10 +24,26 @@ Slate's library is moving from Markdown files with Git sync and a Lucene index t
 | Setting | Meaning |
 | --- | --- |
 | `Database__ConnectionString` | An Npgsql connection string. When it's empty, the database is off and `/v1/database` reports `NotConfigured`. |
+| `Database__Mirror` | `false` stops the phase 2 copy (below). On by default when the database is configured. |
 
 When the API starts, it connects in the background and applies any pending migrations. If Postgres isn't reachable, it retries with backoff from 2 seconds up to 60 seconds and reports `Unavailable`. Startup never blocks on the database during phases 1 and 2.
 
-`GET /v1/database` reports `state`, `schemaVersion`, `latestSchemaVersion`, `migratedAt` and `detail`. The state is one of `NotConfigured`, `Starting`, `Ready`, `Unavailable` or `Incompatible`.
+`GET /v1/database` reports `state`, `schemaVersion`, `latestSchemaVersion`, `migratedAt`, `detail` and `mirror`. The state is one of `NotConfigured`, `Starting`, `Ready`, `Unavailable` or `Incompatible`. **Settings → Storage** in the web app shows the same thing in one line.
+
+## The copy (phase 2)
+
+While the Markdown library is still the source of truth, the API keeps a copy of it in the database and checks the copy after every change. Nothing reads from the copy yet; it's how phase 3 gets proven safe.
+
+- **When it runs.** Once the database is `Ready`, and again whenever the library changes. It checks for changes every two seconds. `POST /v1/database/mirror` runs it at once; at most one such run starts every 30 seconds, and an unchanged library checked in that time just gets the last result.
+- **What it copies.** Every note, folder and attachment record, and which notes use which attachments. A note's `body` is its exact Markdown source, front matter included, so the cutover can serve it byte for byte. `front_matter` holds a parsed copy of the tags, aliases, type, status and dates, for queries. Each change to a note adds a row to `item_versions`.
+- **What it checks.** After each copy it reads everything back and compares it with the library: each note's path, title and source (by SHA-256), every folder, every note-to-attachment link, and every folder's listing as the database would serve it. `mirror.state` is `InSync` when all of that matches, and `Different` (with counts and up to 20 examples in `mirror.comparison`) when it doesn't. The next run rewrites the copy from the library, so a difference that stays `Different` across runs points at a real mismatch to fix before cutover.
+- **An incomplete library is never copied.** If rereading the library fails partway, the list of notes is incomplete until a reread succeeds. Runs fail in that time, rather than copying the partial list and deleting the rest from the database.
+- **Names the database can't tell apart.** The library compares names ignoring case the way .NET does; the database's unique indexes use its own `lower()`, which in a Unicode-aware locale can fold two of those names into one (the theta symbol `ϴ` and `θ`). A run looks for such pairs first and, if there are any, fails with their names before changing anything. Rename one of each.
+- **One library per database.** If the database already holds a different library (another `library` row), the copy stops before changing anything and `mirror.state` is `Failed` with the reason. Point Slate at an empty database or at that library's own.
+- **Notes with a NUL character.** Postgres text can't hold NUL, so a note with one (only an outside edit can make one; Slate refuses to save it) is left out of the copy and reported. While it's left out, its row and its `item_versions` rows in the copy are gone; once the NUL is removed, the next run copies it again with a fresh history. That's deliberate: until cutover, Git holds every note's real history, and the copy's `item_versions` only record the changes the mirror saw. Restoring an older version that has one drops the NUL. A YAML escape that decodes to NUL (`title: "E\0x"`) is different: Slate drops the NUL when it reads the front matter, so the title is `Ex` everywhere (and a value that was only NULs counts as absent), and the note is copied like any other.
+- **Failure reasons.** `mirror.detail` shows a reason as is only when it is one of the mirror's own (a different library, an incomplete reread). Any other failure shows a general message, and the details, which can name server paths, go to the server log.
+- **Turning it off.** Set `Database__Mirror=false`. The copy stays in the database, unused.
+- **Not yet copied.** Comments, share links, notifications and devices still live in their files. They move at cutover.
 
 ## Migrations
 
@@ -37,14 +53,14 @@ When the API starts, it connects in the background and applies any pending migra
 - If the database's schema is newer than the build, the API refuses to touch it (`Incompatible`). This stops an old image from running against a newer schema after a rollback.
 - Never edit a migration that has shipped. Add a new one instead.
 
-## Schema (migration 0001)
+## Schema (migrations 0001 and 0002)
 
 - **`items`** holds every library entry. `kind` is `note`, `image`, `file`, `table` or `sheet`. Other columns:
   - `path` is unique, ignoring case. `folder` is generated from `path`.
   - `title`, `body` and `front_matter` (JSON).
   - `content` (JSON) holds the structured data for non-note kinds.
   - `revision`, `created_at` and `updated_at`.
-  - `search` is a generated full-text vector: the title has weight A, the body weight C.
+  - `search` is a generated full-text vector: the title has weight A, the body weight C. Postgres caps one at 1 MB, so for a note whose full vector would be larger, `slate_search_vector` (migration 0002) indexes the title and the first 100,000 characters of the body instead.
   - Indexes: full text (GIN), title trigrams for fuzzy matching, a tag index on `front_matter->'tags'`, and `updated_at`.
 - **`item_versions`** keeps earlier revisions of an item. Deleting the item deletes them.
 - **`folders`** holds folder paths, including empty folders. A check rejects leading, trailing or doubled slashes.
@@ -58,7 +74,7 @@ The database tests need a real Postgres. Without one, they pass without doing an
 
 ```bash
 export SLATE_TEST_POSTGRES="Host=127.0.0.1;Port=5432;Username=slate;Password=...;Database=postgres"
-dotnet test tests/Slate.Lib.Tests --filter "FullyQualifiedName~DatabaseTests"
+dotnet test tests/Slate.Lib.Tests --filter "FullyQualifiedName~DatabaseTests|FullyQualifiedName~MirrorTests"
 ```
 
 Each test creates a database named `slate_test_<random>` and drops it afterwards. CI runs these tests in the `validate-postgres` job, against the same Postgres image the cluster uses.

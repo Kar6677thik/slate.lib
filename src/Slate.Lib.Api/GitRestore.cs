@@ -13,6 +13,10 @@ public sealed partial class GitSyncService
     {
         if (request.Mode is not ("current" or "new" or "recover")) throw new ArgumentException("Choose restore, restore as new, or deleted-note recovery.");
         var historical = await HistoricalNoteAsync(id, request.Commit, token);
+        // Slate no longer saves NUL characters (see LibraryMutations.RejectNul), but an older version may hold one from an
+        // outside edit. A restore drops them rather than refusing: they carry nothing in Markdown, and this keeps every
+        // older version restorable.
+        var markdown = historical.Markdown.Replace("\0", string.Empty, StringComparison.Ordinal);
         await gate.WaitAsync(token);
         try
         {
@@ -23,7 +27,7 @@ public sealed partial class GitSyncService
                 if (request.Mode == "current")
                 {
                     var current = library.Read(id);
-                    var source = PortableNoteLinks.Rewrite(historical.Markdown, historical.Path, current.Path, new Dictionary<string, string> { [historical.Path] = current.Path });
+                    var source = PortableNoteLinks.Rewrite(markdown, historical.Path, current.Path, new Dictionary<string, string> { [historical.Path] = current.Path });
                     result = library.Update(id, new(source, request.Revision ?? ""));
                 }
                 else
@@ -33,9 +37,9 @@ public sealed partial class GitSyncService
                     var identity = request.Mode == "new" ? Guid.NewGuid() : id;
                     var filename = request.Name.EndsWith(".md", StringComparison.OrdinalIgnoreCase) ? request.Name : request.Name + ".md";
                     var destination = request.Folder.Length == 0 ? filename : request.Folder + "/" + filename;
-                    var source = PortableNoteLinks.Rewrite(historical.Markdown, historical.Path, destination, new Dictionary<string, string> { [historical.Path] = destination });
+                    var source = PortableNoteLinks.Rewrite(markdown, historical.Path, destination, new Dictionary<string, string> { [historical.Path] = destination });
                     if (request.Mode == "new") source = NoteDocument.ReplaceId(source, identity);
-                    result = library.CreateNote(new(request.Folder, request.Name, historical.Title, identity, source));
+                    result = library.CreateNote(new(request.Folder, request.Name, historical.Title.Replace("\0", string.Empty, StringComparison.Ordinal), identity, source));
                 }
                 CommitPendingCoreAsync(token).GetAwaiter().GetResult(); // Ordinary new commit; no reset, checkout of old HEAD, or history rewrite.
                 return result;

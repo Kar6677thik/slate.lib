@@ -133,6 +133,12 @@ builder.Services.AddHostedService<GitBackgroundService>();
 // A factory registration, so the container owns the data source and disposes it at shutdown.
 builder.Services.AddSingleton(_ => new Slate.Lib.Api.Database.SlateDatabase(builder.Configuration["Database:ConnectionString"]));
 builder.Services.AddHostedService<Slate.Lib.Api.Database.DatabaseStartupService>();
+// Phase 2 of docs/STORAGE.md: keep a checked copy of the library in the database. Database:Mirror=false turns it off.
+var mirrorEnabled = !string.Equals(builder.Configuration["Database:Mirror"], "false", StringComparison.OrdinalIgnoreCase);
+builder.Services.AddSingleton(provider => new Slate.Lib.Api.Database.LibraryMirrorService(
+    provider.GetRequiredService<Slate.Lib.Api.Database.SlateDatabase>(), provider.GetRequiredService<LibraryStore>(), provider.GetRequiredService<AssetStore>(),
+    mirrorEnabled, provider.GetRequiredService<ILogger<Slate.Lib.Api.Database.LibraryMirrorService>>()));
+builder.Services.AddHostedService(provider => provider.GetRequiredService<Slate.Lib.Api.Database.LibraryMirrorService>());
 builder.Services.Configure<ForwardedHeadersOptions>(options =>
 {
     options.ForwardedHeaders = ForwardedHeaders.XForwardedProto;
@@ -221,7 +227,13 @@ app.MapGet("/health/ready", (OperationalHealth health) =>
     var ready = health.Readiness();
     return ready.Ready ? Results.Ok(new { status = ready.State }) : Results.Json(new { status = "NotReady", detail = ready.State }, statusCode: 503);
 });
-app.MapGet("/v1/database", (Slate.Lib.Api.Database.SlateDatabase database) => Results.Ok(database.Status));
+app.MapGet("/v1/database", (Slate.Lib.Api.Database.SlateDatabase database, Slate.Lib.Api.Database.LibraryMirrorService mirror) =>
+    Results.Ok(database.Status with { Mirror = mirror.Status }));
+// Copies the library and checks the copy now, rather than at the next change.
+app.MapPost("/v1/database/mirror", async (Slate.Lib.Api.Database.SlateDatabase database, Slate.Lib.Api.Database.LibraryMirrorService mirror, CancellationToken cancellationToken) =>
+    !mirror.Enabled || database.Status.State != "Ready"
+        ? Results.Problem("The database copy is off or the database isn't ready.", statusCode: 409)
+        : Results.Ok(await mirror.RunAsync(cancellationToken, manual: true)));
 app.MapGet("/v1/status", (LibraryStore library, SearchIndex search, LinkIndex links, GitSyncService git, OperationalHealth health) =>
 {
     var backup = health.ReadBackupStatus();

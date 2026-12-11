@@ -4,7 +4,7 @@ using Npgsql;
 namespace Slate.Lib.Api.Database;
 
 /// <summary>The library database's current condition, as the API reports it.</summary>
-public sealed record DatabaseStatus(string State, int SchemaVersion, int LatestSchemaVersion, DateTimeOffset? MigratedAt, string? Detail);
+public sealed record DatabaseStatus(string State, int SchemaVersion, int LatestSchemaVersion, DateTimeOffset? MigratedAt, string? Detail, MirrorStatus? Mirror = null);
 
 /// <summary>
 /// The connection to the Postgres library database. While the Markdown library is still canonical

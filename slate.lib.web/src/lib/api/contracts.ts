@@ -371,3 +371,18 @@ export interface SharedFolderView {
   notes: { id: string; title: string; folder: string }[];
   expiresAt?: string | null;
 }
+
+/** The library database and its checked copy of the library (docs/STORAGE.md, phase 2). */
+export interface DatabaseStatus {
+  state: "NotConfigured" | "Starting" | "Ready" | "Unavailable" | "Incompatible" | string;
+  schemaVersion: number;
+  latestSchemaVersion: number;
+  migratedAt?: string | null;
+  detail?: string | null;
+  mirror?: {
+    state: "Off" | "Waiting" | "Syncing" | "InSync" | "Different" | "Failed" | string;
+    syncedAt?: string | null;
+    comparison?: { checkedAt: string; items: number; folders: number; missing: number; extra: number; different: number } | null;
+    detail?: string | null;
+  } | null;
+}
