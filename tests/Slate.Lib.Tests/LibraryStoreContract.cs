@@ -86,7 +86,15 @@ public abstract class LibraryStoreContract
             Assert.Throws<DirectoryNotFoundException>(() => store.ReadPath("science/databases/Note.md"));
             Assert.Throws<DirectoryNotFoundException>(() => store.List("science", 0));
         }
-        else Assert.Equal(fixture.NoteId, store.ReadPath("science/databases/note.md").Id);
+        else
+        {
+            // Where case doesn't matter, a differently-cased path names the same note, with the same revision, and a save
+            // with that revision is accepted.
+            var alias = store.ReadPath("science/databases/note.md");
+            Assert.Equal(("science/databases/note.md", fixture.NoteId), (alias.Path, alias.Id));
+            Assert.Equal(store.Read(fixture.NoteId).Revision, alias.Revision);
+            store.Update(alias.Id, new(alias.Markdown + "\nSaved through a differently-cased path.", alias.Revision));
+        }
     }
 
     [Fact]

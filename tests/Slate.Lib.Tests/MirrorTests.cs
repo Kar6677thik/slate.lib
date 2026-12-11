@@ -201,6 +201,18 @@ public sealed class MirrorTests
         await db.ExecuteAsync($"delete from items where id = '{fixture.NoteId}'");
         (_, differences) = LibraryMirror.CompareReads(library, store, library.Snapshot());
         Assert.Contains(new MirrorDifference("different", "read: note (FileNotFoundException)", "Science/Databases/Note.md"), differences);
+
+        // Paging follows the files' pages even when the database can't answer one: both pages of a 101-note folder are reported.
+        for (var i = 0; i < 101; i++) fixture.Write($"Paging/n{i:D3}.md", $"---\nid: {Guid.NewGuid()}\n---\n# {i}\n");
+        library.Refresh();
+        await LibraryMirror.SyncAsync(db.Source, library.Snapshot(), []);
+        await db.ExecuteAsync("delete from folders where path = 'Paging'");
+        (_, differences) = LibraryMirror.CompareReads(library, store, library.Snapshot());
+        Assert.Contains(new MirrorDifference("different", "read: listing page 0 (DirectoryNotFoundException)", "Paging"), differences);
+        Assert.Contains(new MirrorDifference("different", "read: listing page 1 (DirectoryNotFoundException)", "Paging"), differences);
+
+        // A cancelled check stops instead of reading on.
+        Assert.Throws<OperationCanceledException>(() => LibraryMirror.CompareReads(library, store, library.Snapshot(), new CancellationToken(true)));
     }
 
     private static async Task<string[]> Folders(TestDatabase db)

@@ -65,8 +65,10 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
             {
                 if (!string.Equals(reader.GetString(1), relative, LibraryStore.PathComparison)) continue;
                 var (id, body) = (reader.GetGuid(0), reader.GetString(3));
-                // The path as asked for, as the file store answers it.
-                return new(id, relative, reader.GetString(2), body, LibraryStore.Revision(id, relative, body));
+                // The path as asked for, as the file store answers it, but the revision of the note as stored: where case
+                // doesn't matter (Windows) a differently-cased path still names the same note and revision, so a save with
+                // it is accepted.
+                return new(id, relative, reader.GetString(2), body, LibraryStore.Revision(id, reader.GetString(1), body));
             }
         // A folder on the way that isn't there is a missing folder, as on disk; either way the API answers 404.
         var parent = Parent(relative);

@@ -256,26 +256,37 @@ public static class LibraryMirror
     /// <summary>
     /// Reads the library through <paramref name="database"/> the way the API will after the cutover and compares each answer
     /// with <paramref name="files"/>'s: every note by id and by path, and every page of every folder. Returns how many
-    /// reads were compared and the ones that differed.
+    /// reads were compared and the differences. A read that couldn't be compared (the files couldn't answer it) is a
+    /// difference too, so a match always means every read was checked.
     /// </summary>
-    public static (int Reads, IReadOnlyList<MirrorDifference> Differences) CompareReads(ILibraryStore files, ILibraryStore database, LibrarySnapshot snapshot)
+    public static (int Reads, IReadOnlyList<MirrorDifference> Differences) CompareReads(ILibraryStore files, ILibraryStore database, LibrarySnapshot snapshot, CancellationToken cancellationToken = default)
     {
         var differences = new List<MirrorDifference>();
         var reads = 0;
-        void Check<T>(string what, string where, Func<ILibraryStore, T> read, Func<T, T, bool> same)
+        static bool Expected(Exception exception) => exception is IOException or InvalidDataException or ArgumentException;
+        // Compares one read and returns the files' answer (null if they had none), so paging can follow it whatever the
+        // database answered.
+        T? Check<T>(string what, string where, Func<ILibraryStore, T> read, Func<T, T, bool> same) where T : class
         {
-            reads++;
+            cancellationToken.ThrowIfCancellationRequested();
             T expected;
             try { expected = read(files); }
-            catch (Exception exception) when (exception is IOException or InvalidDataException or ArgumentException) { return; } // the files can't answer; the copy check reports that
+            catch (Exception exception) when (Expected(exception))
+            {
+                differences.Add(new("different", $"read: {what} not compared; the files couldn't answer ({exception.GetType().Name})", where));
+                return null;
+            }
             try
             {
-                if (!same(expected, read(database))) differences.Add(new("different", "read: " + what, where));
+                var actual = read(database);
+                reads++;
+                if (!same(expected, actual)) differences.Add(new("different", "read: " + what, where));
             }
-            catch (Exception exception) when (exception is IOException or InvalidDataException or ArgumentException)
+            catch (Exception exception) when (Expected(exception))
             {
                 differences.Add(new("different", $"read: {what} ({exception.GetType().Name})", where));
             }
+            return expected;
         }
         foreach (var note in snapshot.Notes.Where(n => !HasNul(n)))
         {
@@ -284,15 +295,8 @@ public static class LibraryMirror
         }
         foreach (var folder in snapshot.Folders.Prepend(""))
             for (int? page = 0; page is { } current;)
-            {
-                FolderPage? expected = null;
-                Check("listing page " + current, Where(folder), store => store.List(folder, current), (a, b) =>
-                {
-                    expected = a;
-                    return a.Path == b.Path && a.NextPage == b.NextPage && a.Entries.SequenceEqual(b.Entries);
-                });
-                page = expected?.NextPage;
-            }
+                page = Check("listing page " + current, Where(folder), store => store.List(folder, current),
+                    (a, b) => a.Path == b.Path && a.NextPage == b.NextPage && a.Entries.SequenceEqual(b.Entries))?.NextPage;
         return (reads, differences);
     }
 
@@ -422,7 +426,7 @@ public sealed class LibraryMirrorService(SlateDatabase database, ILibraryStore l
                 {
                     // Phase 3: read everything back through the database store as the API will, and compare with the files.
                     var store = new DatabaseLibraryStore(source, paths, library, () => { });
-                    var (reads, differences) = LibraryMirror.CompareReads(library, store, snapshot);
+                    var (reads, differences) = LibraryMirror.CompareReads(library, store, snapshot, cancellationToken);
                     comparison = comparison with
                     {
                         Reads = reads,
