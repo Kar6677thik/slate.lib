@@ -123,13 +123,16 @@ builder.Services.AddSingleton<LibraryStore>();
 // once, when the library is first needed at startup; switching either way checks first and may refuse (see LibraryCutover).
 builder.Services.AddSingleton(provider => Slate.Lib.Api.Database.LibraryCutover.Decide(builder.Configuration["Library:Store"],
     provider.GetRequiredService<Slate.Lib.Api.Database.SlateDatabase>(), provider.GetRequiredService<LibraryPaths>(), provider.GetRequiredService<LibraryStore>(),
-    provider.GetRequiredService<AssetStore>(), provider.GetRequiredService<GitSyncService>(), provider.GetRequiredService<ILoggerFactory>().CreateLogger("Slate.Lib.Api.LibraryCutover")));
+    provider.GetRequiredService<AssetStore>(), provider.GetRequiredService<GitSyncService>(), provider.GetRequiredService<ILoggerFactory>().CreateLogger("Slate.Lib.Api.LibraryCutover"),
+    state: new Slate.Lib.Api.Database.ServerStateFiles(Path.Combine(stateRoot, "shares.json"), Path.Combine(stateRoot, "notifications.json"))));
 builder.Services.AddSingleton<ILibraryStore>(provider => provider.GetRequiredService<Slate.Lib.Api.Database.LibraryServing>().Library);
-builder.Services.AddSingleton(_ => new NotificationStore(Path.Combine(stateRoot, "notifications.json")));
+builder.Services.AddSingleton(provider => new NotificationStore(Path.Combine(stateRoot, "notifications.json"), null,
+    provider.GetRequiredService<Slate.Lib.Api.Database.LibraryServing>().DatabaseNotifications));
 builder.Services.AddSingleton(provider => new NoteCommentStore(provider.GetRequiredService<LibraryPaths>(), provider.GetRequiredService<ILibraryStore>(), provider.GetRequiredService<GitSyncService>(),
     provider.GetRequiredService<Slate.Lib.Api.Database.LibraryServing>().DatabaseComments));
 builder.Services.AddSingleton(tokens);
-builder.Services.AddSingleton(_ => new NoteShareStore(Path.Combine(stateRoot, "shares.json")));
+builder.Services.AddSingleton(provider => new NoteShareStore(Path.Combine(stateRoot, "shares.json"), null,
+    provider.GetRequiredService<Slate.Lib.Api.Database.LibraryServing>().DatabaseShares));
 // The port of the share listener: unauthenticated, read-only, and serving share routes only. Unset: no share links open.
 var sharePort = builder.Configuration.GetValue<int?>("Sharing:Port");
 builder.Services.AddSingleton(new OperationalHealth(paths.Root, assetRoot, authenticationFile, backupStatusFile));
@@ -150,6 +153,8 @@ builder.Services.AddSingleton(provider => new Slate.Lib.Api.Database.LibraryMirr
 builder.Services.AddHostedService(provider => provider.GetRequiredService<Slate.Lib.Api.Database.LibraryMirrorService>());
 builder.Services.AddSingleton<Slate.Lib.Api.Database.ExportCheckService>();
 builder.Services.AddHostedService(provider => provider.GetRequiredService<Slate.Lib.Api.Database.ExportCheckService>());
+// Step 11: copy the Git history into the database's versions, once.
+builder.Services.AddHostedService<Slate.Lib.Api.Database.GitHistoryImportService>();
 builder.Services.Configure<ForwardedHeadersOptions>(options =>
 {
     options.ForwardedHeaders = ForwardedHeaders.XForwardedProto;

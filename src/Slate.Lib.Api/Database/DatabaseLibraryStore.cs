@@ -503,7 +503,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         {
             var subtree = Subtree(tx, item.Path, path);
             files.EnsureFolderMovable(item.Path, path, Holds(item.Path, subtree.Notes));
-            files.AnnounceFolderGone(request.Path);
+            FolderGone(tx, request.Path);
             return (new LibraryMutation(target, true), MoveFolder(tx, item.Path, path, subtree));
         }
         var note = item.Note!;
@@ -531,7 +531,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         {
             var subtree = Subtree(tx, item.Path, path);
             files.EnsureFolderMovable(item.Path, path, Holds(item.Path, subtree.Notes));
-            files.AnnounceFolderGone(request.SourcePath);
+            FolderGone(tx, request.SourcePath);
             return (new LibraryMutation(target, true), MoveFolder(tx, item.Path, path, subtree));
         }
         var note = item.Note!;
@@ -597,7 +597,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
             if (item.IsDirectory)
             {
                 files.EnsureFolderHolds(item.Path, holds!);
-                files.AnnounceFolderGone(request.Path);
+                FolderGone(tx, request.Path);
                 tx.Execute("delete from items where starts_with(path, @prefix)", ("prefix", item.Path + "/"));
                 tx.Execute("delete from folders where path = @path or starts_with(path, @prefix)", ("path", item.Path), ("prefix", item.Path + "/"));
             }
@@ -810,7 +810,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
             CheckSize(repair.ProposedMarkdown);
         }
         if (preview.Operation is "move" or "rename" or "delete")
-            foreach (var item in preview.Items) if (item.IsDirectory) files.AnnounceFolderGone(item.SourcePath);
+            foreach (var item in preview.Items) if (item.IsDirectory) FolderGone(tx, item.SourcePath);
 
         var changes = new List<FileChange>();
         foreach (var root in plan.Roots)
@@ -918,10 +918,13 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     private T Change<T>(Func<Transaction, (T Result, IReadOnlyList<FileChange> Files)> work) => files.WithWriterLock(() =>
     {
         (T Result, IReadOnlyList<FileChange> Files) done;
+        List<string> gone;
+        int closed;
         using (var connection = source.OpenConnection())
         using (var transaction = connection.BeginTransaction())
         {
             var tx = new Transaction(connection, transaction, assets);
+            gone = tx.Gone;
             tx.Execute("select pg_advisory_xact_lock(@key)", ("key", LibraryMirror.LockKey));
             try { done = work(tx); }
             catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
@@ -929,8 +932,13 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
                 // The checks above find clashes first; this is the database's own guard behind them.
                 throw new LibraryConflictException("The destination already exists.");
             }
+            closed = tx.SharesClosed;
             transaction.Commit();
         }
+        // Listeners hear of folders that went once the change is in, and the share link file catches up with the links
+        // the change closed.
+        foreach (var path in gone) files.AnnounceFolderGone(path);
+        if (closed > 0) SharesClosed?.Invoke();
         if (done.Files.Count > 0)
         {
             try { files.Export(done.Files); }
@@ -942,6 +950,29 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         }
         return done.Result;
     });
+
+    /// <summary>
+    /// Whether share links are kept in the database (step 10 of docs/STORAGE.md). Then a folder that moves or goes closes
+    /// its links in the change's own transaction, so a change that fails closes none, and one that commits leaves no
+    /// moment when an old link could open the folder's new place or a new folder at the old one.
+    /// </summary>
+    public bool SharesInDatabase { get; set; }
+
+    /// <summary>Runs after a change closed share links in its transaction, to write the share link file through.</summary>
+    public Action? SharesClosed { get; set; }
+
+    // A folder that moves or goes takes its share links with it. Kept in the database, they close in this transaction and
+    // listeners hear after it commits; otherwise the file store's listeners close them now, before the change.
+    private void FolderGone(Transaction tx, string path)
+    {
+        if (!SharesInDatabase) { files.AnnounceFolderGone(path); return; }
+        tx.SharesClosed += tx.Execute("""
+            update shares set revoked_at = now()
+            where revoked_at is null and folder is not null and (expires_at is null or expires_at > now())
+                and (lower(folder) = lower(@gone) or starts_with(lower(folder), lower(@gone) || '/'))
+            """, ("gone", path.TrimEnd('/')));
+        tx.Gone.Add(path);
+    }
 
     private sealed record Item(string Path, bool IsDirectory, LibraryNote? Note);
 
@@ -1047,6 +1078,10 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     /// <summary>One change's transaction, with the lookups and writes changes are made of. Paths here are as stored.</summary>
     private sealed class Transaction(NpgsqlConnection connection, NpgsqlTransaction transaction, AssetStore? assets)
     {
+        /// <summary>Folders the change moves or removes, announced once it commits.</summary>
+        public List<string> Gone { get; } = [];
+        public int SharesClosed;
+
         public int Execute(string sql, params (string Name, object Value)[] parameters)
         {
             using var command = Command(sql, parameters);

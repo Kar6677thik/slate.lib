@@ -16,16 +16,16 @@ public sealed class NotificationStore
     public const int MaxNotesPerNotification = 50;
     public const int PageSize = 30;
     public static readonly TimeSpan BundleWindow = TimeSpan.FromMinutes(10);
-    private sealed record Document(int SchemaVersion, IReadOnlyList<SlateNotification> Notifications);
-    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = false };
-    private readonly string file;
     private readonly Lock gate = new();
     private readonly Func<DateTimeOffset> clock;
+    // Where the feed is kept: its file (the default), or the database (step 10 of docs/STORAGE.md), which writes each
+    // change through to the file.
+    private readonly INotificationFile storage;
 
-    public NotificationStore(string file, Func<DateTimeOffset>? clock = null)
+    public NotificationStore(string file, Func<DateTimeOffset>? clock = null, INotificationFile? storage = null)
     {
-        this.file = Path.GetFullPath(file);
         this.clock = clock ?? (() => DateTimeOffset.UtcNow);
+        this.storage = storage ?? new NotificationFile(file);
     }
 
     public void CommentAdded(NotificationActor actor, NoteCommentsView note, CommentThreadView thread, NoteComment comment)
@@ -119,7 +119,27 @@ public sealed class NotificationStore
 
     private static bool Own(SlateNotification item, Guid? requester) => requester is not null && item.Actor.DeviceId == requester;
 
-    private IReadOnlyList<SlateNotification> Load()
+    private IReadOnlyList<SlateNotification> Load() => storage.Read();
+
+    private void Save(List<SlateNotification> items) => storage.Write([.. items.OrderByDescending(item => item.UpdatedAt).Take(MaxNotifications)]);
+}
+
+/// <summary>Where the activity feed is kept, newest first: in its file, or in the database.</summary>
+public interface INotificationFile
+{
+    IReadOnlyList<SlateNotification> Read();
+
+    void Write(IReadOnlyList<SlateNotification> notifications);
+}
+
+/// <summary>The activity feed's file, in the Git state directory, never committed.</summary>
+public sealed class NotificationFile(string file) : INotificationFile
+{
+    private sealed record Document(int SchemaVersion, IReadOnlyList<SlateNotification> Notifications);
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = false };
+    private readonly string file = Path.GetFullPath(file);
+
+    public IReadOnlyList<SlateNotification> Read()
     {
         if (!File.Exists(file)) return [];
         try
@@ -134,16 +154,18 @@ public sealed class NotificationStore
         }
     }
 
-    private void Save(List<SlateNotification> items)
+    public void Write(IReadOnlyList<SlateNotification> notifications)
     {
-        var ordered = items.OrderByDescending(item => item.UpdatedAt).Take(MaxNotifications).ToArray();
         Directory.CreateDirectory(Path.GetDirectoryName(file)!);
         var temp = file + ".tmp-" + Guid.NewGuid().ToString("N");
         try
         {
-            File.WriteAllText(temp, JsonSerializer.Serialize(new Document(1, ordered), Json), new UTF8Encoding(false));
+            File.WriteAllText(temp, JsonSerializer.Serialize(new Document(1, notifications), Json), new UTF8Encoding(false));
             File.Move(temp, file, true);
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }
     }
+
+    /// <summary>The feed exactly as this file would write it, to compare copies.</summary>
+    public static string Serialize(IReadOnlyList<SlateNotification> notifications) => JsonSerializer.Serialize(new Document(1, notifications), Json);
 }

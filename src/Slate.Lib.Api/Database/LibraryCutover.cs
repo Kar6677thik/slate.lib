@@ -17,6 +17,8 @@ public sealed class LibraryServing
     public required ILibraryStore Library { get; init; }
     public DatabaseLibraryStore? DatabaseStore { get; init; }
     public DatabaseCommentFiles? DatabaseComments { get; init; }
+    public DatabaseShareFile? DatabaseShares { get; init; }
+    public DatabaseNotificationFile? DatabaseNotifications { get; init; }
     public FileImport? Import { get; init; }
     /// <summary>Why the store serving isn't the one configured, if it isn't. Stays until the next start.</summary>
     public string? Detail { get; init; }
@@ -104,6 +106,9 @@ public sealed class FileImport(NpgsqlDataSource source, LibraryPaths paths, Libr
     }
 }
 
+/// <summary>The server state files that move into the database with the library (step 10): share links and the activity feed.</summary>
+public sealed record ServerStateFiles(string Shares, string Notifications);
+
 public static class LibraryCutover
 {
     /// <summary>
@@ -121,7 +126,7 @@ public static class LibraryCutover
     /// then would let them diverge from the database that's meant to be the source.
     /// </summary>
     public static LibraryServing Decide(string? wanted, SlateDatabase database, LibraryPaths paths, LibraryStore files, AssetStore assets, GitSyncService? git, ILogger logger,
-        TimeSpan? patience = null)
+        TimeSpan? patience = null, ServerStateFiles? state = null)
     {
         wanted = string.IsNullOrWhiteSpace(wanted) ? LibraryServing.Files : wanted.Trim().ToLowerInvariant();
         if (wanted is not (LibraryServing.Files or LibraryServing.Database))
@@ -162,6 +167,18 @@ public static class LibraryCutover
         store.Comments = databaseComments;
         store.GitImport = import.Run;
         import.CatchUp = store.CatchUpBeforeImport;
+        // Share links and the activity feed move with the library when their files are named (the API always names them).
+        var shares = state is null ? null : new DatabaseShareFile(source, new ShareFile(state.Shares));
+        var notifications = state is null ? null : new DatabaseNotificationFile(source, new NotificationFile(state.Notifications));
+        if (shares is not null)
+        {
+            store.SharesInDatabase = true;
+            store.SharesClosed = () =>
+            {
+                try { shares?.VerifyFile(); }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { } // The export check tries again.
+            };
+        }
         void MarkServes()
         {
             Directory.CreateDirectory(Path.GetDirectoryName(serves)!);
@@ -171,17 +188,52 @@ public static class LibraryCutover
         LibraryServing ServeDatabase(string? detail = null, string? problem = null, (ExportCheck, ExportCheck, DateTimeOffset)? check = null)
         {
             MarkServes();
-            return new() { Store = LibraryServing.Database, Library = store, DatabaseStore = store, DatabaseComments = databaseComments, Import = import, Detail = detail, Problem = problem, StartupCheck = check };
+            return new()
+            {
+                Store = LibraryServing.Database, Library = store, DatabaseStore = store, DatabaseComments = databaseComments, Import = import, Detail = detail,
+                Problem = problem, StartupCheck = check, DatabaseShares = shares, DatabaseNotifications = notifications,
+            };
         }
+        // Brings the share link and feed files up to date from the database; how many it rewrote.
+        int VerifyState() => (shares?.VerifyFile() == true ? 1 : 0) + (notifications?.VerifyFile() == true ? 1 : 0);
 
         if (wanted == LibraryServing.Database && stored == LibraryServing.Database)
         {
+            // A library the database served before share links and the feed moved has them only in their files: they're
+            // copied in once, before anything compares the two (which would write the empty tables over the files).
+            string? stateProblem = null;
+            if (state is not null)
+            {
+                try
+                {
+                    if (!StateMoved(source, files.LibraryId))
+                    {
+                        stateProblem = MoveState(state, shares!, notifications!);
+                        if (stateProblem is null) MarkStateMoved(source, files.LibraryId);
+                    }
+                }
+                catch (Exception exception) when (Unchecked(exception) || exception is System.Text.Json.JsonException)
+                {
+                    stateProblem = exception.Message;
+                }
+                if (stateProblem is not null)
+                {
+                    // Their files keep serving them until a later start can copy them in.
+                    logger.LogCritical("Share links and notifications couldn't be copied into the database, so their files keep them: {Reason}", stateProblem);
+                    shares = null;
+                    notifications = null;
+                    store.SharesInDatabase = false;
+                    store.SharesClosed = null;
+                }
+            }
             // The library is served whatever the check finds; a file it can't read only stops the check until it's fixed.
             try
             {
                 if (CheckFiles(files, import, store, databaseComments, logger) is not var (notes, threads))
                     return ServeDatabase(problem: "Changes made to the files outside Slate are waiting to be taken into the database; the export check waits for them.");
-                logger.LogInformation("The database serves the library. Startup export check: {Notes}; comments: {Comments}.", Describe(notes), Describe(threads));
+                var rewrittenState = VerifyState();
+                logger.LogInformation("The database serves the library. Startup export check: {Notes}; comments: {Comments}; server state files rewritten: {State}.",
+                    Describe(notes), Describe(threads), rewrittenState);
                 return ServeDatabase(check: (notes, threads, DateTimeOffset.UtcNow));
             }
             catch (Exception exception) when (Unchecked(exception))
@@ -210,6 +262,13 @@ public static class LibraryCutover
                     logger.LogCritical("{Reason}", reason);
                     return ServeFiles(reason);
                 }
+                if (state is not null && MoveState(state, shares!, notifications!) is { } stateReason)
+                {
+                    var reason = "The first switch to the database was refused: " + stateReason + " The files serve.";
+                    logger.LogCritical("{Reason}", reason);
+                    return ServeFiles(reason);
+                }
+                if (state is not null) MarkStateMoved(source, files.LibraryId);
                 // The copies were just compared and match, so neither store has anything still to write to the files.
                 store.Verified();
                 databaseComments.Verified();
@@ -240,6 +299,7 @@ public static class LibraryCutover
                 if (CheckFiles(files, import, store, databaseComments, logger) is not var (checkedNotes, checkedThreads))
                     return ServeDatabase("Switching back to the files was refused: changes made to the files outside Slate are still waiting to be taken into the database. The database serves.");
                 (notes, threads) = (checkedNotes, checkedThreads);
+                VerifyState();
             }
             catch (Exception exception) when (Unchecked(exception))
             {
@@ -271,6 +331,51 @@ public static class LibraryCutover
     /// </summary>
     internal static (ExportCheck Notes, ExportCheck Comments)? CheckFiles(LibraryStore files, FileImport import, DatabaseLibraryStore store, DatabaseCommentFiles comments, ILogger logger) =>
         files.WithWriterLock<(ExportCheck, ExportCheck)?>(() => import.Settle(logger) ? (store.VerifyExport(), comments.VerifyFiles()) : null);
+
+    private static bool StateMoved(NpgsqlDataSource source, Guid libraryId)
+    {
+        using var connection = source.OpenConnection();
+        using var command = new NpgsqlCommand("select state_moved_at is not null from library where id = @id", connection);
+        command.Parameters.AddWithValue("id", libraryId);
+        return command.ExecuteScalar() is true;
+    }
+
+    private static void MarkStateMoved(NpgsqlDataSource source, Guid libraryId)
+    {
+        using var connection = source.OpenConnection();
+        using var command = new NpgsqlCommand("update library set state_moved_at = now() where id = @id", connection);
+        command.Parameters.AddWithValue("id", libraryId);
+        command.ExecuteNonQuery();
+    }
+
+    // Copies the share links and the feed into the database, then reads them back: null if they match the files, or why not.
+    private static string? MoveState(ServerStateFiles state, DatabaseShareFile shares, DatabaseNotificationFile notifications)
+    {
+        ShareDocument links;
+        try
+        {
+            links = new ShareFile(state.Shares).Read() ?? new(1, []);
+            if (links is not { SchemaVersion: 1, Shares: not null }) return "the share link file has an unsupported schema.";
+        }
+        catch (Exception exception) when (exception is System.Text.Json.JsonException or IOException or UnauthorizedAccessException)
+        {
+            return "the share link file can't be read (" + exception.Message + ").";
+        }
+        // Links a folder change closed whose closing only reached the side file are closed in the copy too.
+        var closingFile = Path.GetFullPath(state.Shares) + ".closing";
+        if (File.Exists(closingFile))
+        {
+            var closing = File.ReadAllLines(closingFile).Select(line => Guid.TryParse(line, out var id) ? id : Guid.Empty).ToHashSet();
+            var at = NoteShareStore.Microseconds(DateTimeOffset.UtcNow);
+            links = links with { Shares = [.. links.Shares.Select(s => closing.Contains(s.Id) && s.RevokedAt is null ? s with { RevokedAt = at } : s)] };
+        }
+        var feed = new NotificationFile(state.Notifications).Read();
+        shares.Replace(links);
+        notifications.Replace(feed);
+        if (!DatabaseShareFile.Same(shares.Read(), links)) return "the share links copied into the database don't match their file.";
+        if (!DatabaseNotificationFile.Same(notifications.Read(), feed)) return "the notifications copied into the database don't match their file.";
+        return null;
+    }
 
     // What can stop an export check: a file it can't read or reread (the library's own checks refuse it), or the database.
     internal static bool Unchecked(Exception exception) =>
@@ -380,6 +485,8 @@ public sealed class ExportCheckService(LibraryServing serving, ILogger<ExportChe
             Set(Status with { Detail = "Changes made to the files outside Slate are waiting to be taken into the database; the export check waits for them." });
             return Status;
         }
+        serving.DatabaseShares?.VerifyFile();
+        serving.DatabaseNotifications?.VerifyFile();
         if (notes.Failed > 0 || threads.Failed > 0)
             logger.LogWarning("The export check couldn't repair {Notes} notes or folders and {Comments} comment files.", notes.Failed, threads.Failed);
         Set(new(serving.Store, serving.Detail, Trim(notes), Trim(threads), DateTimeOffset.UtcNow, store.ExportFailures, comments.ExportFailures));
