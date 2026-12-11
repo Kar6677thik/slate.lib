@@ -20,6 +20,7 @@ import {
   CircleHelp,
   ListChecks,
   BrainCircuit,
+  Sheet as SheetIcon,
 } from "lucide-react";
 import { useApi } from "@/lib/auth/context";
 import { ApiError } from "@/lib/api/client";
@@ -221,10 +222,16 @@ export function Explorer() {
     title: "",
     body: "",
   });
+  const [kind, setKind] = useState<NewKind | null>(null);
   const { register } = useCommandRuntime();
   useEffect(
     () =>
-      register("explorer", { "create.question": () => setQuestionOpen(true) }),
+      register("explorer", {
+        "create.question": () => setQuestionOpen(true),
+        "create.sheet": () => setKind("sheet"),
+        "create.table": () => setKind("table"),
+        "create.files": () => setKind("files"),
+      }),
     [register],
   );
   const api = useApi(),
@@ -279,6 +286,9 @@ export function Explorer() {
             onClick={() => setQuestionOpen(true)}
           >
             <CircleHelp size={15} />
+          </IconButton>
+          <IconButton label="New spreadsheet, table or file note" onClick={() => setKind("sheet")}>
+            <SheetIcon size={15} />
           </IconButton>
           <IconButton
             label={selecting ? "Stop selecting" : "Select items"}
@@ -500,7 +510,116 @@ export function Explorer() {
           </div>
         </form>
       </Modal>
+      <NewKindDialog kind={kind} setKind={setKind} />
     </section>
+  );
+}
+
+type NewKind = "sheet" | "table" | "files";
+const kindLabels: Record<NewKind, string> = { sheet: "Spreadsheet", table: "Table", files: "Images or files" };
+
+/** Creates a spreadsheet, a table (a sheet whose first row names the columns), or a note made of uploaded images or files. */
+function NewKindDialog({ kind, setKind }: { kind: NewKind | null; setKind: (kind: NewKind | null) => void }) {
+  const api = useApi();
+  const cache = useQueryClient();
+  const w = useWorkspace();
+  const [form, setForm] = useState({ title: "", name: "", folder: "" });
+  const [files, setFiles] = useState<File[]>([]);
+  const create = useMutation({
+    mutationFn: () =>
+      kind === "files"
+        ? api.filesNote(form.folder.trim(), form.name.trim(), form.title.trim(), files)
+        : api.sheet(form.folder.trim(), form.name.trim(), form.title.trim(), kind === "table"),
+    onSuccess: (note) => {
+      void cache.invalidateQueries({ queryKey: ["folder"] });
+      setKind(null);
+      setForm({ title: "", name: "", folder: "" });
+      setFiles([]);
+      w.open(note.id);
+    },
+  });
+  const close = () => !create.isPending && setKind(null);
+  return (
+    <Modal
+      open={kind !== null}
+      onClose={close}
+      title={kind ? `New ${kindLabels[kind].toLowerCase()}` : "New"}
+      description="Spreadsheets and tables are edited as grids with formulas; a file note holds uploaded images or files."
+    >
+      <form
+        className="form-stack"
+        onSubmit={(event) => {
+          event.preventDefault();
+          create.mutate();
+        }}
+      >
+        <label>
+          Kind
+          <select value={kind ?? "sheet"} onChange={(event) => setKind(event.target.value as NewKind)}>
+            {(Object.keys(kindLabels) as NewKind[]).map((option) => (
+              <option key={option} value={option}>
+                {kindLabels[option]}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Title
+          <input
+            autoFocus
+            required
+            maxLength={200}
+            value={form.title}
+            onChange={(event) => setForm((value) => ({ ...value, title: event.target.value, name: value.name || event.target.value }))}
+          />
+        </label>
+        <label>
+          Note name
+          <input
+            required
+            pattern={"[^\\/\\\\]+"}
+            title="A note name can't contain / or \"
+            value={form.name}
+            onChange={(event) => setForm((value) => ({ ...value, name: event.target.value }))}
+          />
+        </label>
+        <label>
+          Folder
+          <input
+            value={form.folder}
+            onChange={(event) => setForm((value) => ({ ...value, folder: event.target.value }))}
+            placeholder="Library root"
+          />
+        </label>
+        {kind === "files" && (
+          <label>
+            Images or files
+            <input
+              type="file"
+              multiple
+              required
+              onChange={(event) => {
+                const picked = Array.from(event.target.files ?? []);
+                setFiles(picked);
+                if (picked[0] && !form.title) {
+                  const base = picked[0].name.replace(/\.[^.]+$/, "");
+                  setForm((value) => ({ ...value, title: value.title || base, name: value.name || base }));
+                }
+              }}
+            />
+          </label>
+        )}
+        {create.isError && <div className="error-message" role="alert">{create.error instanceof ApiError ? create.error.message : "Couldn't create it."}</div>}
+        <div className="dialog-actions">
+          <Button type="button" variant="outline" onClick={close}>
+            Cancel
+          </Button>
+          <Button type="submit" disabled={create.isPending || (kind === "files" && files.length === 0)}>
+            {create.isPending ? "Creating…" : "Create"}
+          </Button>
+        </div>
+      </form>
+    </Modal>
   );
 }
 

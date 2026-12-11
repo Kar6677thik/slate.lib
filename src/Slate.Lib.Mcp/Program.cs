@@ -171,10 +171,19 @@ builder.Services.AddMcpServer()
     .WithTools<IntelligenceTools>()
     .WithTools<LearningTools>()
     .WithTools<CommentTools>()
+    .WithTools<SheetTools>()
+    .WithTools<FileTools>()
     .WithPrompts<LibraryPrompts>();
 
 builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 1024 * 1024);
 var app = builder.Build();
+// Tool calls can carry a file of up to 8 MB (attach_file, create_file_note), which base64 and JSON make about 11 MB.
+app.Use(async (context, next) =>
+{
+    if (context.Request.Path.StartsWithSegments("/mcp") && context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit)
+        limit.MaxRequestBodySize = 12 * 1024 * 1024;
+    await next();
+});
 app.UseForwardedHeaders();
 app.UseMiddleware<OriginValidationMiddleware>();
 app.Use(async (context, next) =>

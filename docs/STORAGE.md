@@ -16,7 +16,7 @@ Slate's library is moving from Markdown files with Git sync and a Lucene index t
 | 1 | The database foundation: schema, migrations, startup, `/v1/database`, a Postgres StatefulSet, and backups with a restore drill | The database is unused, so remove it |
 | 2 | An importer from Markdown, plus shadow reads that compare database results with file results | Turn shadow reads off |
 | 3 | Cutover: reads and writes go to the database. The Markdown library stays on disk, read-only | Point the API back at the files |
-| 4 | New kinds: images and files, tables, and spreadsheets that the UI and MCP can both edit | Hide the new kinds |
+| 4 | New kinds: images and files, tables, and spreadsheets that the UI and MCP can both edit (done) | Hide the new kinds |
 | 5 | Remove Lucene, the link index and Git sync | None needed: the database has been the source of truth since phase 3 |
 
 ## Configuration
@@ -153,6 +153,21 @@ Minor findings from review, left for later. From step 9 on, every pull request i
   - If the database commits the first switch but the acknowledgement is lost, the switch is treated as refused: the marker is removed and the files serve while the database records that it does. Check the record again before serving the files.
   - The file store reads every note when the API starts, so a Markdown file it refuses (not UTF-8, say) stops startup whichever store serves. Slate only writes files it can read, so this needs an outside edit; letting the database serve regardless would be better.
   - Git records a fast-forward as done before the database import's marker is written; a crash between the two leaves the pulled change in the files and in Git, but not marked for import. The export check would then write the database's older note back over it (Git still has the pulled version).
+
+## New kinds (phase 4)
+
+Spreadsheets, tables and image or file notes are notes whose Markdown holds the content, marked by `type` in the front matter. They aren't separate items with JSON `content`, which was the first plan. Keeping them as Markdown means the export, history, comments, sharing, search and backups all work for them unchanged, and the files on disk stay readable. The `content` column stays unused for now.
+
+- **Spreadsheets and tables** (`type: sheet`): a ```` ```sheet ```` block whose body is CSV (RFC 4180) of the cells as entered. A formula starts with `=`. ```` ```sheet header ```` makes the first row the column names, which is what a table is. A note can hold more than one block, and any note can carry one.
+  - The web app shows each top-level block as a grid: arrows move, typing or Enter edits, Enter or Tab commits, Escape cancels, Delete clears. There are buttons to add a row or a column and to download the CSV. An edit rewrites the block and saves the note like a ticked task. Shared pages show the grid read-only.
+  - Formulas follow Excel: operators, `A1`, `$A$1` and `A1:B9` references, and the functions listed in [MCP_TOOLS.md](MCP_TOOLS.md#spreadsheets). A sheet holds at most 1,000 rows and 100 columns. Numbers show as Excel's General format does (15 significant digits).
+  - Evaluation is bounded, the same way in both evaluators. A formula is at most 8,192 characters long, with brackets, functions and signs nested at most 100 deep, and a chain of references can run about 1,000 cells. One evaluation visits at most two million range cells in total; past that a formula reads `#ERROR!`. Text made with `&` or `CONCAT` is capped at 32,767 characters a value, as in Excel, and 8 million in all; past either cap it reads `#VALUE!`.
+  - An edit made while the note is saving, or while an upload is under way, is held by the grid ("Not saved yet") and saved once the note can take it.
+  - Left for later (from review of #37): a note with `\(x\)` style math shows its sheets read-only, since the math rewrite shifts the offsets an edit would use. The grid also draws every cell, so a sheet near the 1,000 by 100 limit is slow to edit; it should draw only the cells in view.
+  - There are two evaluators: `Slate.Lib.Core/Sheets.cs` for MCP, and `slate.lib.web/src/lib/sheet/sheet.ts` for the grid. Both run the cases in `tests/fixtures/sheet-cases.json`, so they can't drift apart without a test failing.
+  - Agents use `read_sheet`, `update_sheet_cells`, `append_sheet_rows` and `create_sheet`. Each edit checks the note's revision.
+- **Image and file notes** (`type: image` when every file is an image, otherwise `type: file`): the files are uploaded as assets and the note links them, so images show inline and other files download. The explorer and the command palette create them (New image or file note), and agents use `create_file_note` and `attach_file` (base64, at most 8 MB a file). CSV, XLSX and PPTX uploads keep their type and extension.
+- **Creating them:** the explorer's new-kind button and the command palette entries New spreadsheet, New table and New image or file note. `type:sheet`, `type:image` and `type:file` work in search.
 
 ## Migrations
 

@@ -136,6 +136,104 @@ public sealed class McpEndToEndTests
     }
 
     [Fact]
+    public async Task AgentsCreateReadAndEditSpreadsheetsWithFormulas()
+    {
+        using var library = new DisposableLibrary();
+        var canonicalToken = new ApiDeviceTokens(library.DeviceFile).Create("mcp-sheets");
+        using var api = new DisposableApiFactory(library);
+        _ = api.CreateClient();
+        using var canonicalHandler = api.Server.CreateHandler();
+        using var mcp = new DisposableMcpFactory(canonicalHandler, canonicalToken, library.LibraryId);
+        using var client = mcp.CreateClient();
+
+        var created = await Call(client, "create_sheet", new { folderPath = "", name = "Budget", title = "Budget", csv = "Item,Cost\nRent,1200\nFood,300", header = true });
+        Assert.True(created.GetProperty("success").GetBoolean(), created.GetRawText());
+        var sheet = created.GetProperty("data");
+        var noteId = sheet.GetProperty("noteId").GetGuid();
+        Assert.True(sheet.GetProperty("header").GetBoolean());
+        Assert.Equal(3, sheet.GetProperty("rows").GetInt32());
+
+        var note = await Call(client, "read_note", new { noteId });
+        var markdown = note.GetProperty("data").GetProperty("markdown").GetString()!;
+        Assert.Contains("type: sheet", markdown, StringComparison.Ordinal);
+        Assert.Contains("```sheet header\nItem,Cost\nRent,1200\nFood,300\n```", markdown, StringComparison.Ordinal);
+
+        var revision = sheet.GetProperty("revision").GetString()!;
+        var updated = await Call(client, "update_sheet_cells", new { noteId, revision, cells = new Dictionary<string, string> { ["A4"] = "Total", ["B4"] = "=SUM(B2:B3)", ["C1"] = "Share", ["C2"] = "=ROUND(B2/B$4, 2)" } });
+        Assert.True(updated.GetProperty("success").GetBoolean(), updated.GetRawText());
+        var cells = updated.GetProperty("data").GetProperty("cells").EnumerateArray().ToDictionary(cell => cell.GetProperty("address").GetString()!);
+        Assert.Equal("1500", cells["B4"].GetProperty("value").GetString());
+        Assert.Equal("=SUM(B2:B3)", cells["B4"].GetProperty("input").GetString());
+        Assert.Equal("0.8", cells["C2"].GetProperty("value").GetString());
+
+        var stale = await Call(client, "update_sheet_cells", new { noteId, revision, cells = new Dictionary<string, string> { ["B2"] = "1" } });
+        Assert.False(stale.GetProperty("success").GetBoolean());
+        Assert.Equal("stale_revision", stale.GetProperty("error").GetProperty("code").GetString());
+
+        var appended = await Call(client, "append_sheet_rows", new { noteId, revision = updated.GetProperty("data").GetProperty("revision").GetString(), rows = new[] { new[] { "Travel", "500" } } });
+        Assert.True(appended.GetProperty("success").GetBoolean(), appended.GetRawText());
+        var read = await Call(client, "read_sheet", new { noteId });
+        var after = read.GetProperty("data").GetProperty("cells").EnumerateArray().ToDictionary(cell => cell.GetProperty("address").GetString()!);
+        Assert.Equal("Travel", after["A5"].GetProperty("value").GetString());
+        Assert.Equal("1500", after["B4"].GetProperty("value").GetString());
+
+        // A description with a sheet of its own: the grid made from csv is the one returned, by its own index.
+        var described = await Call(client, "create_sheet", new { folderPath = "", name = "Described", csv = "1\n2", header = false, description = "An example:\n\n```sheet\nx\n```" });
+        Assert.True(described.GetProperty("success").GetBoolean(), described.GetRawText());
+        Assert.Equal(1, described.GetProperty("data").GetProperty("sheet").GetInt32());
+        Assert.Equal("1\n2", described.GetProperty("data").GetProperty("csv").GetString());
+        // One that leaves a code block open would hide the grid, so nothing is created.
+        var hidden = await Call(client, "create_sheet", new { folderPath = "", name = "Hidden", csv = "1", description = "```js\nlet x;" });
+        Assert.False(hidden.GetProperty("success").GetBoolean());
+        var missing = await Call(client, "create_sheet", new { folderPath = "", name = "Hidden", csv = "1" });
+        Assert.True(missing.GetProperty("success").GetBoolean(), missing.GetRawText());
+
+        var plain = await Call(client, "create_note", new { folderPath = "", name = "Plain.md", title = "Plain" });
+        var none = await Call(client, "read_sheet", new { noteId = plain.GetProperty("data").GetProperty("id").GetGuid() });
+        Assert.False(none.GetProperty("success").GetBoolean());
+    }
+
+    [Fact]
+    public async Task AgentsCreateImageNotesAndAttachFiles()
+    {
+        using var library = new DisposableLibrary();
+        var canonicalToken = new ApiDeviceTokens(library.DeviceFile).Create("mcp-files");
+        using var api = new DisposableApiFactory(library);
+        _ = api.CreateClient();
+        using var canonicalHandler = api.Server.CreateHandler();
+        using var mcp = new DisposableMcpFactory(canonicalHandler, canonicalToken, library.LibraryId);
+        using var client = mcp.CreateClient();
+
+        // A 1x1 PNG.
+        const string png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+        var created = await Call(client, "create_file_note", new { folderPath = "", name = "Dot", filename = "dot.png", contentBase64 = png, contentType = "image/png", description = "A single pixel." });
+        Assert.True(created.GetProperty("success").GetBoolean(), created.GetRawText());
+        var data = created.GetProperty("data");
+        Assert.True(data.GetProperty("image").GetBoolean());
+        var assetId = data.GetProperty("assetId").GetGuid();
+        var note = await Call(client, "read_note", new { noteId = data.GetProperty("noteId").GetGuid() });
+        var markdown = note.GetProperty("data").GetProperty("markdown").GetString()!;
+        Assert.Contains("type: image", markdown, StringComparison.Ordinal);
+        Assert.Contains($"![dot.png](.assets/{assetId:D}.png)", markdown, StringComparison.Ordinal);
+        Assert.Contains("A single pixel.", markdown, StringComparison.Ordinal);
+
+        var target = await Call(client, "create_note", new { folderPath = "", name = "Report.md", title = "Report" });
+        var targetId = target.GetProperty("data").GetProperty("id").GetGuid();
+        var revision = target.GetProperty("data").GetProperty("revision").GetString()!;
+        var text = Convert.ToBase64String("col\n1\n"u8.ToArray());
+        var attached = await Call(client, "attach_file", new { noteId = targetId, revision, filename = "data.csv", contentBase64 = text, contentType = "text/csv", caption = "Raw numbers:" });
+        Assert.True(attached.GetProperty("success").GetBoolean(), attached.GetRawText());
+        Assert.False(attached.GetProperty("data").GetProperty("image").GetBoolean());
+        var after = (await Call(client, "read_note", new { noteId = targetId })).GetProperty("data").GetProperty("markdown").GetString()!;
+        Assert.Contains("Raw numbers:\n\n[data.csv](.assets/", after, StringComparison.Ordinal);
+
+        var stale = await Call(client, "attach_file", new { noteId = targetId, revision, filename = "x.txt", contentBase64 = text });
+        Assert.Equal("stale_revision", stale.GetProperty("error").GetProperty("code").GetString());
+        var bad = await Call(client, "attach_file", new { noteId = targetId, revision = attached.GetProperty("data").GetProperty("revision").GetString(), filename = "x.txt", contentBase64 = "not base64!" });
+        Assert.False(bad.GetProperty("success").GetBoolean());
+    }
+
+    [Fact]
     public async Task AgentFindsReaderQuestionsAndAnswersWithACommentOrALinkedPage()
     {
         using var library = new DisposableLibrary();

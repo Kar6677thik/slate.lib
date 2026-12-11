@@ -1,5 +1,5 @@
 "use client";
-import { Children, isValidElement, useState, type ReactNode } from "react";
+import { Children, createContext, isValidElement, useContext, useState, type ReactNode } from "react";
 import dynamic from "next/dynamic";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -17,7 +17,9 @@ import { normalizeMathDelimiters } from "@/lib/markdown/math";
 import { useOptionalWorkspace } from "@/features/notes/workspace-context";
 import type { Links, SharedNoteLink } from "@/lib/api/contracts";
 import { IconButton } from "@/components/common/primitives";
+import { renderBlock, sheetInfo } from "@/lib/sheet/sheet";
 const Diagram = dynamic(() => import("./diagram"), { ssr: false });
+const SheetGrid = dynamic(() => import("./sheet"), { ssr: false });
 const MathReader = dynamic(() => import("./math-reader"), { ssr: false });
 export type MarkdownProps = {
   source: string;
@@ -27,6 +29,9 @@ export type MarkdownProps = {
   path?: string;
   /** Called with the source offset of a task list item whose checkbox the reader clicked. */
   onToggleTask?: (offset: number) => void;
+  /** Called to replace the source from `start` to `end` (a block the reader edited, such as a sheet) with `text`. */
+  /** Replaces a block of the source; false when the note can't take the change yet (a save is under way). */
+  onEditBlock?: (start: number, end: number, text: string) => boolean;
   /**
    * A public share link's view of the note. The note then renders on its own: embedded files load through the link
    * (at `assets/{id}` under `base`) instead of the owner's session, and links to other notes become plain text unless
@@ -79,6 +84,24 @@ function matchLink<T extends { raw: string; target: string; heading?: string | n
   return candidates.find((l) => l.raw === target || l.raw === `[[${target}]]`) ?? candidates.find(whole) ?? candidates.find(bare);
 }
 const outward = /^(?:https?:|mailto:|#)/i;
+type Position = { start: { offset?: number; column: number }; end: { offset?: number } } | undefined;
+/**
+ * A ```sheet block at the top level of the note, read from the source itself (as Slate.Lib.Core's SheetBlocks reads it):
+ * whether its first row is a header, and its CSV.
+ */
+function sheetBlock(source: string, position: Position) {
+  const start = position?.start.offset;
+  const end = position?.end.offset;
+  if (start == null || end == null || position!.start.column !== 1) return null;
+  const lines = source.slice(start, end).split("\n").map((line) => line.replace(/\r$/, ""));
+  const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(lines[0]);
+  const info = fence && (fence[1][0] !== "`" || !fence[2].includes("`")) ? sheetInfo(fence[2]) : null;
+  if (!fence || !info) return null;
+  let body = lines.slice(1);
+  const closing = new RegExp(`^ {0,3}${fence[1][0] === "`" ? "`" : "~"}{${fence[1].length},}[ \\t]*$`);
+  if (body.length > 0 && closing.test(body.at(-1)!)) body = body.slice(0, -1);
+  return { start, end, header: info.header, csv: body.join("\n").replace(/\n+$/, "") };
+}
 function plain(children: ReactNode): string {
   return Children.toArray(children)
     .map((c) =>
@@ -122,10 +145,27 @@ function CodeBlock({ children }: { children: ReactNode }) {
     </div>
   );
 }
+// What a code block needs from the note it's in. Passed by context so the block renderer can be one stable component:
+// ReactMarkdown remounts a component whose function changes, which would throw away a sheet's selection on every save.
+type BlockSource = { source: string; title?: string; onEditBlock?: MarkdownProps["onEditBlock"]; shared: boolean };
+const BlockContext = createContext<BlockSource>({ source: "", shared: false });
+function BlockRenderer({ node, children }: { node?: { position?: unknown }; children?: ReactNode }) {
+  const { source, title, onEditBlock, shared } = useContext(BlockContext);
+  const sheet = sheetBlock(source, node?.position as Position);
+  if (!sheet) return <CodeBlock>{children}</CodeBlock>;
+  return (
+    <SheetGrid
+      csv={sheet.csv}
+      header={sheet.header}
+      title={title}
+      onChange={onEditBlock && !shared ? (csv) => onEditBlock(sheet.start, sheet.end, renderBlock(csv, sheet.header)) : undefined}
+    />
+  );
+}
 export default function Markdown(props: MarkdownProps) {
   const source = normalizeMathDelimiters(props.source);
   // Rewriting delimiters shifts source offsets, so task toggling only stays enabled when nothing was rewritten.
-  const rendered = source === props.source ? props : { ...props, source, onToggleTask: undefined };
+  const rendered = source === props.source ? props : { ...props, source, onToggleTask: undefined, onEditBlock: undefined };
   return /\$[^\n$]+\$|\$\$/.test(source) ? (
     <MathReader {...rendered} />
   ) : (
@@ -138,6 +178,7 @@ export function MarkdownBody({
   title,
   path,
   onToggleTask,
+  onEditBlock,
   shared,
   remarkExtras = [],
   rehypeExtras = [],
@@ -179,6 +220,7 @@ export function MarkdownBody({
   }
   return (
     <article className="markdown">
+      <BlockContext.Provider value={{ source, title, onEditBlock, shared: !!shared }}>
       <ReactMarkdown
         remarkPlugins={[
           remarkGfm,
@@ -236,7 +278,7 @@ export function MarkdownBody({
           h4: ({ children }) => heading(4, children),
           h5: ({ children }) => heading(5, children),
           h6: ({ children }) => heading(6, children),
-          pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
+          pre: BlockRenderer,
           a: ({ children, href }) => {
             const id = assetId(href);
             if (id && shared)
@@ -339,6 +381,7 @@ export function MarkdownBody({
       >
         {source}
       </ReactMarkdown>
+      </BlockContext.Provider>
     </article>
   );
 }

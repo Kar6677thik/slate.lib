@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { renderBlock } from "@/lib/sheet/sheet";
+import { assetMarkdown } from "@/lib/markdown/assets";
 import {
   noteSchema,
   type Note,
@@ -492,6 +494,24 @@ export class SlateApi {
       title: safeTitle,
       initialMarkdown,
     });
+  }
+  /** A spreadsheet note (type: sheet), shown as an editable grid; a table is one whose first row names the columns. */
+  sheet(folderPath: string, name: string, title: string, table: boolean) {
+    const safeTitle = title.trim().replace(/[\r\n]+/g, " ");
+    const initialMarkdown = ["---", "type: sheet", "---", "", `# ${safeTitle}`, "", renderBlock(table ? "Column 1,Column 2,Column 3" : "", table), ""].join("\n");
+    return this.create(folderPath, name, { title: safeTitle, initialMarkdown });
+  }
+  /** A note that is its images or files (type: image when every one is an image, otherwise type: file), uploaded first. */
+  async filesNote(folderPath: string, name: string, title: string, files: File[]) {
+    const assets = [];
+    for (const file of files) assets.push(await this.upload(file));
+    const safeTitle = title.trim().replace(/[\r\n]+/g, " ");
+    const fileName = name.trim().toLowerCase().endsWith(".md") ? name.trim() : `${name.trim()}.md`;
+    const folder = folderPath.trim().replace(/^\/+|\/+$/g, "");
+    const path = folder ? `${folder}/${fileName}` : fileName;
+    const type = assets.every((asset) => asset.inlineImage) ? "image" : "file";
+    const initialMarkdown = ["---", `type: ${type}`, "---", "", `# ${safeTitle}`, "", ...assets.flatMap((asset) => [assetMarkdown(path, asset), ""])].join("\n");
+    return this.create(folderPath, name, { title: safeTitle, initialMarkdown });
   }
   folder(parentPath: string, name: string) {
     return this.post<Mutation>("v1/folders", { parentPath, name });
