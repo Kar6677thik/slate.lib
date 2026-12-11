@@ -529,6 +529,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
             var folders = item.IsDirectory ? tx.FoldersFrom(item.Path) : [];
             var notes = item.IsDirectory ? tx.NotesUnder(item.Path) : [item.Note!];
             if (stored is not null) foreach (var path in folders) paths.Resolve(stored + path[item.Path.Length..]);
+            if (operation == "delete" && item.IsDirectory) files.EnsureDeletable(item.Path, notes.ToDictionary(note => note.Id, note => note.Path[item.Path.Length..]));
             foreach (var note in notes)
             {
                 bytes += Utf8.GetByteCount(note.Markdown);
@@ -562,6 +563,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         }).ToArray();
         var byId = all.ToDictionary(note => note.Id);
         var repairs = operation is "move" or "rename" ? NoteWorkflows.IncomingRepairs(all.Select(note => (note.Id, note.Path)), id => byId[id], moved, links) : [];
+        foreach (var repair in repairs) CheckSize(repair.ProposedMarkdown);
         var fingerprint = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(
             System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { items, notes = planNotes, repairs }, BulkJson)));
         var preview = new BulkPreview(request.OperationId, operation, items, planNotes.Length, fingerprint, repairs);
@@ -579,10 +581,13 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         {
             // An operation the file store prepared (before the switch) stays the file store's: a retry of one it applied
             // reports that; one it never applied has to be previewed again here.
+            // Its journal answers without applying anything: the file store's apply would flush Git again under this lock.
             if (BulkRecordOf(request.OperationId) is null)
             {
                 if (!files.HasBulkOperation(request.OperationId)) throw new FileNotFoundException();
-                if (files.BulkStatus(request.OperationId).State == "completed") return files.ApplyBulk(request);
+                if (files.BulkPreviewOf(request.OperationId).Fingerprint != request.Fingerprint) throw new LibraryPreconditionException("The operation preview changed.");
+                var status = files.BulkStatus(request.OperationId);
+                if (status.State == "completed") return status;
                 throw new LibraryConflictException("This operation is no longer pending. Preview the selection again.");
             }
             return Change(tx => ApplyBulk(tx, request));
@@ -605,21 +610,26 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
             current[note.Id] = now;
         }
         var rename = preview.Operation == "rename";
+        var notes = plan.Notes.ToDictionary(note => note.Id);
         foreach (var root in plan.Roots)
         {
             if (root.IsDirectory && (!tx.FoldersFrom(root.Path).SequenceEqual(root.Folders) || !tx.NotesUnder(root.Path).Select(note => note.Id).Order().SequenceEqual(root.Notes.Order())))
                 throw new LibraryPreconditionException("The folder contents changed since the preview.");
+            if (root.IsDirectory && preview.Operation == "delete")
+                files.EnsureDeletable(root.Path, root.Notes.ToDictionary(id => id, id => notes[id].Path[root.Path.Length..]));
             if (root.Target is not { } target) continue;
             if (!(rename && target.Equals(root.Path, StringComparison.OrdinalIgnoreCase))) tx.EnsureAvailable(target);
             files.EnsureFreeOnDisk(preview.Operation is "copy" or "duplicate" ? null : root.Path, target);
         }
         var repairs = request.RepairIncoming ? preview.Repairs ?? [] : [];
         foreach (var repair in repairs)
+        {
             if (tx.NoteById(repair.Id)?.Revision != repair.Revision) throw new LibraryPreconditionException("An incoming-link source changed. Preview this move again.");
+            CheckSize(repair.ProposedMarkdown);
+        }
         if (preview.Operation is "move" or "rename" or "delete")
             foreach (var item in preview.Items) if (item.IsDirectory) files.AnnounceFolderGone(item.SourcePath);
 
-        var notes = plan.Notes.ToDictionary(note => note.Id);
         var changes = new List<FileChange>();
         foreach (var root in plan.Roots)
         {

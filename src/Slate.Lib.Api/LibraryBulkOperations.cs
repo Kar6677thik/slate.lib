@@ -15,6 +15,9 @@ public sealed partial class LibraryStore
     /// <summary>Whether this store has a journal for the operation (prepared, applied or rolled back).</summary>
     internal bool HasBulkOperation(Guid id) { lock (gate) return Directory.Exists(OperationDirectory(id)); }
 
+    /// <summary>The preview of an operation this store journaled, to check a retry's fingerprint without applying anything.</summary>
+    internal BulkPreview BulkPreviewOf(Guid id) { lock (gate) return ReadBulk(OperationDirectory(id)).Preview; }
+
     public BulkPreview PreviewBulk(BulkOperationRequest request)
     {
         lock (gate)

@@ -381,14 +381,27 @@ public sealed partial class LibraryStore
     {
         if (CaseOnlyChange(source, destination))
         {
-            var temp = Path.Combine(Path.GetDirectoryName(source)!, ".slate-tmp-" + Guid.NewGuid().ToString("N"));
-            if (directory) { Directory.Move(source, temp); Directory.Move(temp, destination); }
-            else { File.Move(source, temp); File.Move(temp, destination); }
+            MoveThroughTemp(source, destination, directory);
             return;
         }
         EnsureAvailable(destination);
         if (directory) Directory.Move(source, destination); else File.Move(source, destination);
     }
+
+    // Renames in two steps, so it works where the volume ignores case (the destination is the source itself there).
+    private static void MoveThroughTemp(string source, string destination, bool directory)
+    {
+        var temp = Path.Combine(Path.GetDirectoryName(source)!, ".slate-tmp-" + Guid.NewGuid().ToString("N"));
+        if (directory) { Directory.Move(source, temp); Directory.Move(temp, destination); }
+        else { File.Move(source, temp); File.Move(temp, destination); }
+    }
+
+    /// <summary>
+    /// Whether a rename only changes the case of the name, on any platform. A bulk rename may do that everywhere (it's how
+    /// a name's case is fixed); the item keeps its own name, so it can't clash with itself.
+    /// </summary>
+    internal static bool SameNameOtherCase(string source, string destination) =>
+        string.Equals(source, destination, StringComparison.OrdinalIgnoreCase) && !string.Equals(source, destination, StringComparison.Ordinal);
 
     private void CopyDirectory(string source, string destination)
     {

@@ -72,7 +72,8 @@ public sealed partial class LibraryStore
                             structural = true;
                             if (id is { } moving) ExpectNote(from, moving);
                             else ExpectFolder(from, holds ?? new Dictionary<Guid, string>(), placement: true);
-                            MovePhysical(paths.Resolve(from), paths.Resolve(to), id is null);
+                            if (SameNameOtherCase(from, to)) MoveThroughTemp(paths.Resolve(from), paths.Resolve(to), id is null);
+                            else MovePhysical(paths.Resolve(from), paths.Resolve(to), id is null);
                             break;
                         case FileChange.DeleteItem(var relative, var id, var recursive, var holds):
                             structural = true;
@@ -162,8 +163,38 @@ public sealed partial class LibraryStore
             // What's moved, and the folder it goes into, must be on disk too, or the files couldn't follow.
             if (from is not null && !Directory.Exists(paths.Resolve(from)) && !File.Exists(paths.Resolve(from))) throw new FileNotFoundException();
             if (!Directory.Exists(Path.GetDirectoryName(destination))) throw new DirectoryNotFoundException();
-            if (from is not null && CaseOnlyChange(paths.Resolve(from), destination)) return;
+            if (from is not null && SameNameOtherCase(from, to)) return;
             EnsureAvailable(destination);
+        }
+    }
+
+    /// <summary>
+    /// Refuses to let a bulk delete take a folder holding anything but the notes the database put there and .gitkeep
+    /// markers: another file, a hidden file or folder, a link, or a note the database doesn't hold. Those were never shown
+    /// to whoever reviewed the delete, Git doesn't keep the other files, and the file store refuses them too.
+    /// </summary>
+    internal void EnsureDeletable(string relative, IReadOnlyDictionary<Guid, string> holds)
+    {
+        lock (gate)
+        {
+            var full = paths.Resolve(relative);
+            if (!Directory.Exists(full)) return;
+            var pending = new Stack<string>([full]);
+            while (pending.TryPop(out var folder))
+                foreach (var entry in Directory.EnumerateFileSystemEntries(folder))
+                {
+                    LibraryPaths.RejectLink(entry);
+                    var name = Path.GetFileName(entry);
+                    if (Directory.Exists(entry))
+                    {
+                        if (name.StartsWith('.')) throw new LibraryConflictException("This folder contains hidden content; review it outside Slate.");
+                        pending.Push(entry);
+                    }
+                    else if (name != ".gitkeep" && (name.StartsWith('.') || !name.EndsWith(".md", StringComparison.OrdinalIgnoreCase)))
+                        throw new LibraryConflictException("This folder contains unsupported files; review them outside Slate.");
+                }
+            try { ExpectFolder(relative, holds, placement: false); }
+            catch (InvalidDataException exception) { throw new LibraryConflictException(exception.Message); }
         }
     }
 

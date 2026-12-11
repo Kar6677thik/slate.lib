@@ -445,6 +445,11 @@ public abstract class LibraryStoreContract
         var renamed = store.Read(fixture.NoteId);
         Assert.Equal("Science/Databases/Renamed.md", renamed.Path);
         Assert.Contains("Note", NoteDocument.Parse(renamed.Markdown, renamed.Path).Aliases);
+        // Changing only the case of a name is a rename too, wherever the library runs.
+        var recase = store.PreviewBulk(new(Guid.NewGuid(), "rename", ["Science/Databases/Renamed.md"], NewName: "RENAMED"));
+        store.ApplyBulk(new(recase.OperationId, recase.Fingerprint));
+        Assert.Equal("Science/Databases/RENAMED.md", store.Read(fixture.NoteId).Path);
+        Assert.Equal(["RENAMED.md"], store.List("Science/Databases", 0).Entries.Select(e => e.Name));
 
         store.CreateFolder(new("", "Old"));
         store.CreateFolder(new("Old", "Inner"));
@@ -753,6 +758,53 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
     }
 
     [Fact]
+    public void ABulkDeleteTakesOnlyWhatTheDatabaseHoldsAndShowed()
+    {
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var (store, _, _) = OpenBoth(fixture);
+        var heard = new List<string>();
+        store.FoldersChanged += folder => { if (folder is not null) heard.Add(folder); };
+        store.CreateFolder(new("", "Old"));
+        store.CreateNote(new("Old", "Kept"));
+        // A file the database doesn't hold (here, one that isn't a note) was never shown to whoever reviews the delete.
+        File.WriteAllText(Path.Combine(fixture.Root, "Old", "scan.pdf"), "not a note");
+        Assert.Throws<LibraryConflictException>(() => store.PreviewBulk(new(Guid.NewGuid(), "delete", ["Old"])));
+        File.Delete(Path.Combine(fixture.Root, "Old", "scan.pdf"));
+        Directory.CreateDirectory(Path.Combine(fixture.Root, "Old", ".private"));
+        Assert.Throws<LibraryConflictException>(() => store.PreviewBulk(new(Guid.NewGuid(), "delete", ["Old"])));
+        Directory.Delete(Path.Combine(fixture.Root, "Old", ".private"));
+
+        // Something turns up after the preview: refused before anything changes or any listener hears of it.
+        var preview = store.PreviewBulk(new(Guid.NewGuid(), "delete", ["Old"]));
+        File.WriteAllText(Path.Combine(fixture.Root, "Old", "Stray.md"), Note(Guid.NewGuid(), "Only on disk"));
+        Assert.Throws<LibraryConflictException>(() => store.ApplyBulk(new(preview.OperationId, preview.Fingerprint)));
+        Assert.True(store.FolderExists("Old"));
+        Assert.Equal("prepared", store.BulkStatus(preview.OperationId).State);
+        Assert.Empty(heard);
+        File.Delete(Path.Combine(fixture.Root, "Old", "Stray.md"));
+        store.ApplyBulk(new(preview.OperationId, preview.Fingerprint));
+        Assert.False(store.FolderExists("Old"));
+        Assert.False(Directory.Exists(Path.Combine(fixture.Root, "Old")));
+        Assert.Equal(["Old"], heard);
+    }
+
+    [Fact]
+    public void ABulkMoveWhoseLinkRepairWouldGrowANoteOverTheLimitIsRefusedAtThePreview()
+    {
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var (store, _, _) = OpenBoth(fixture);
+        store.CreateFolder(new("Empty", "A much longer folder name"));
+        var id = Guid.NewGuid();
+        var start = $"---\nid: {id}\n---\n[note](Science/Databases/Note.md)\n";
+        store.CreateNote(new("", "Source", Id: id, InitialMarkdown: start + new string('x', NoteDocument.MaxBytes - Encoding.UTF8.GetByteCount(start) - 2)));
+        var request = new BulkOperationRequest(Guid.NewGuid(), "move", ["Science/Databases"], "Empty/A much longer folder name");
+        Assert.Throws<InvalidDataException>(() => store.PreviewBulk(request));
+        Assert.Equal("Science/Databases/Note.md", store.Read(fixture.NoteId).Path);
+    }
+
+    [Fact]
     public void ABulkOperationTheFileStorePreparedIsLeftToIt()
     {
         if (Unavailable) return;
@@ -768,6 +820,7 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
         Assert.Throws<LibraryConflictException>(() => store.ApplyBulk(new(pending.OperationId, pending.Fingerprint)));
         Assert.Throws<LibraryConflictException>(() => store.PreviewBulk(new(pending.OperationId, "delete", ["Empty"])));
         Assert.True(files.FolderExists("Empty"));
+        Assert.Throws<LibraryPreconditionException>(() => store.ApplyBulk(new(applied.OperationId, "not the fingerprint")));
         Assert.Throws<FileNotFoundException>(() => store.ApplyBulk(new(Guid.NewGuid(), "anything")));
     }
 

@@ -72,7 +72,7 @@ The work lands in small pull requests, each safe to deploy alone:
    - 6b. Bulk operations (move, copy, duplicate, rename and delete of a selection), each applied in one transaction, with their plans kept in the database (migration 0004). See "Bulk operations" below.
 7. The export's verifier: it compares the files with the database every few seconds and rewrites any that differ.
 8. Comments.
-9. The switch itself, with the checks above and switching back. Then production switches.
+9. The switch itself, with the checks above and switching back. Then production switches. Switching back has to keep what the database recorded about bulk operations (and replay keeps its receipts in files already), so a client retrying an apply, or asking its status, still gets the answer, and an operation ID stays used.
 10. Shares and notifications.
 11. Git history into `item_versions`.
 
@@ -100,7 +100,10 @@ The database store creates, saves, captures, renames, moves, copies and deletes 
 - **Preview.** The database store reads the selection in one transaction, makes the file store's checks (one to 500 items, a folder never into itself, no two items landing on one name, at most 5,000 notes and 64 MiB), and works out everything applying will write: each note's new path and Markdown, with links between the selected notes pointed at their new place (or, for a copy, at the copies, which get new ids), and the link repairs a move offers. That plan is stored in `bulk_operations` beside the preview, and the fingerprint covers both.
 - **Apply.** It checks that every note in the plan still has the revision it had, that each folder still holds the same folders and notes, and that every destination is still free, and it checks the repairs it was asked to make the same way. Then it makes the whole change and marks the operation committed in one transaction, so an operation happens once and entirely or not at all, and is written through to the files. The file store needs a journal and a rollback for the same guarantee; the database doesn't.
 - **Retries and status.** Applying a committed operation again reports it completed and changes nothing. An operation ID is used once, in either store. An operation the file store prepared before the switch stays the file store's: its status is still answered, and a retry of one it applied still reports completed, but one it never applied has to be previewed again.
-- **Where the two stores differ.** As for single changes, the database holds only notes and folders, so a folder with other files in it copies, moves and deletes whole, where the file store refuses it.
+- **What a delete takes.** A bulk delete takes a folder only if its directory holds nothing but the notes the database put there and `.gitkeep` markers. Another file, a hidden file or folder, a link, or a note only on disk was never shown to whoever reviewed the delete, and Git doesn't keep the other files, so it's refused at the preview and again at apply, before any share link closes. The file store refuses the same.
+- **Where the two stores differ.** As for single changes, the database holds only notes and folders, so a folder with other files in it still moves whole (nothing is lost), and a copy takes only its notes and folders, where the file store refuses both.
+- **Size.** A link repair that would take a note over 2 MiB is refused at the preview, like any other save that would.
+- **Case.** A bulk rename may change only the case of a name, on any platform, as in the file store.
 
 ## Migrations
 
