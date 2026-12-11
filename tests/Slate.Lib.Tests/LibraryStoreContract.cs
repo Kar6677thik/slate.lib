@@ -545,6 +545,45 @@ public sealed class DatabaseLibraryStoreContractTests : LibraryStoreContract, ID
     }
 
     [Fact]
+    public void AFolderGoesOnlyWithTheNotesTheDatabasePutsInIt()
+    {
+        // The files are read as they are on disk, not as the file store last indexed them.
+        if (Unavailable) return;
+        using var fixture = new TestLibrary();
+        var (store, _, _) = OpenBoth(fixture);
+        string OnDisk(string path) => Path.Combine(fixture.Root, path);
+
+        // A note's file moved into a folder behind the stores' backs isn't deleted with that folder.
+        var stray = store.CreateNote(new("Empty", "B"));
+        store.CreateFolder(new("", "Box"));
+        File.Move(OnDisk("Empty/B.md"), OnDisk("Box/B.md"));
+        store.Delete(new("Box", true));
+        Assert.Equal(1, store.ExportFailures);
+        Assert.True(File.Exists(OnDisk("Box/B.md")));
+        Assert.True(store.ContainsNote(stray.Id));
+
+        // Two notes whose files swapped places aren't moved with their folder as if each were the other.
+        store.CreateFolder(new("", "Pair"));
+        store.CreateNote(new("Pair", "a"));
+        store.CreateNote(new("Pair", "b"));
+        File.Move(OnDisk("Pair/a.md"), OnDisk("Pair/tmp.md"));
+        File.Move(OnDisk("Pair/b.md"), OnDisk("Pair/a.md"));
+        File.Move(OnDisk("Pair/tmp.md"), OnDisk("Pair/b.md"));
+        store.Rename(new("Pair", "Twins"));
+        Assert.Equal(2, store.ExportFailures);
+        Assert.True(Directory.Exists(OnDisk("Pair")));
+
+        // A move into a folder the files don't have is refused before anything changes or any listener hears.
+        store.CreateFolder(new("", "Elsewhere"));
+        Directory.Delete(OnDisk("Elsewhere"), true);
+        var heard = new List<string>();
+        store.FoldersChanged += folder => { if (folder is not null) heard.Add(folder); };
+        Assert.Throws<DirectoryNotFoundException>(() => store.Move(new("Science/Databases", "Elsewhere")));
+        Assert.Empty(heard);
+        Assert.Equal("Science/Databases/Note.md", store.Read(fixture.NoteId).Path);
+    }
+
+    [Fact]
     public void ASaveThatWouldGrowANoteOverTheLimitIsRefused()
     {
         if (Unavailable) return;

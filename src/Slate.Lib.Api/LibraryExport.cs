@@ -17,16 +17,17 @@ public abstract record FileChange
 
     /// <summary>
     /// Moves or renames a note (<paramref name="Id"/>) or a folder (no id) with everything in it. For a folder,
-    /// <paramref name="Holds"/> lists the notes the database has in it; any other note the files have there stops it.
+    /// <paramref name="Holds"/> maps each note the database has in it to its path inside the folder ("/sub/name.md"); a
+    /// note file there that isn't one of them, or isn't where the database puts it, stops the move.
     /// </summary>
-    public sealed record MoveItem(string From, string To, Guid? Id, IReadOnlyCollection<Guid>? Holds = null) : FileChange;
+    public sealed record MoveItem(string From, string To, Guid? Id, IReadOnlyDictionary<Guid, string>? Holds = null) : FileChange;
 
     /// <summary>
     /// Deletes a note (<paramref name="Id"/>) or a folder (no id). A folder goes with everything in it only when the delete
     /// was confirmed as recursive; otherwise anything still in it stops the delete. As for a move, <paramref name="Holds"/>
-    /// lists a folder's notes, and a note the files have there that the database puts elsewhere stops it.
+    /// maps a folder's notes, and a note file there that the database doesn't have in it stops the delete.
     /// </summary>
-    public sealed record DeleteItem(string Path, Guid? Id, bool Recursive, IReadOnlyCollection<Guid>? Holds = null) : FileChange;
+    public sealed record DeleteItem(string Path, Guid? Id, bool Recursive, IReadOnlyDictionary<Guid, string>? Holds = null) : FileChange;
 }
 
 public sealed partial class LibraryStore
@@ -66,7 +67,7 @@ public sealed partial class LibraryStore
                         case FileChange.MoveItem(var from, var to, var id, var holds):
                             structural = true;
                             if (id is { } moving) ExpectNote(from, moving);
-                            else ExpectFolder(from, holds ?? []);
+                            else ExpectFolder(from, holds ?? new Dictionary<Guid, string>(), placement: true);
                             MovePhysical(paths.Resolve(from), paths.Resolve(to), id is null);
                             break;
                         case FileChange.DeleteItem(var relative, var id, var recursive, var holds):
@@ -81,7 +82,7 @@ public sealed partial class LibraryStore
                             }
                             else if (Directory.Exists(target))
                             {
-                                ExpectFolder(relative, holds ?? []);
+                                ExpectFolder(relative, holds ?? new Dictionary<Guid, string>(), placement: false);
                                 if (!recursive) { var keep = Path.Combine(target, ".gitkeep"); if (File.Exists(keep)) File.Delete(keep); }
                                 Directory.Delete(target, recursive);
                             }
@@ -112,14 +113,24 @@ public sealed partial class LibraryStore
         if (found != id) throw new InvalidDataException($"The file at {relative} holds a different note; it was left alone.");
     }
 
-    // Every note the files have in a folder must be one the database has there too; otherwise moving or deleting the
-    // folder would take a note with it that the database keeps somewhere else.
-    private void ExpectFolder(string relative, IReadOnlyCollection<Guid> holds)
+    // Every note file in a folder must be one the database has there too (and, for a move, at the same place inside it);
+    // otherwise moving or deleting the folder would carry off a note the database keeps somewhere else. The files on
+    // disk are read, not this store's index, which can be behind them.
+    private void ExpectFolder(string relative, IReadOnlyDictionary<Guid, string> holds, bool placement)
     {
-        var prefix = relative + "/";
-        foreach (var (id, path) in notes)
-            if (path.StartsWith(prefix, PathComparison) && !holds.Contains(id))
-                throw new InvalidDataException($"The files hold a note at {path} that the database keeps elsewhere; the folder was left alone.");
+        var folder = paths.Resolve(relative);
+        if (!Directory.Exists(folder)) return;
+        foreach (var file in Directory.EnumerateFiles(folder, "*.md", SearchOption.AllDirectories))
+        {
+            var path = Path.GetRelativePath(paths.Root, file).Replace('\\', '/');
+            if (path.Split('/').Any(segment => segment.StartsWith('.'))) continue; // hidden: never part of the library
+            var inside = path[relative.Length..];
+            Guid? id;
+            try { id = NoteDocument.Parse(ReadFile(path), path, allowMissingId: true).Id; }
+            catch (InvalidDataException) { id = null; }
+            if (id is not { } found || !holds.TryGetValue(found, out var expected) || (placement && !string.Equals(expected, inside, PathComparison)))
+                throw new InvalidDataException($"The files hold a note at {path} that the database doesn't have there; the folder was left alone.");
+        }
     }
 
     /// <summary>
@@ -132,6 +143,9 @@ public sealed partial class LibraryStore
         lock (gate)
         {
             var destination = paths.Resolve(to);
+            // What's moved, and the folder it goes into, must be on disk too, or the files couldn't follow.
+            if (from is not null && !Directory.Exists(paths.Resolve(from)) && !File.Exists(paths.Resolve(from))) throw new FileNotFoundException();
+            if (!Directory.Exists(Path.GetDirectoryName(destination))) throw new DirectoryNotFoundException();
             if (from is not null && CaseOnlyChange(paths.Resolve(from), destination)) return;
             EnsureAvailable(destination);
         }

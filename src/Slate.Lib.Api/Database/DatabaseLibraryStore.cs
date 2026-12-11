@@ -349,7 +349,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         if (LibraryStore.IsSameOrDescendant(target, request.SourcePath))
             throw new ArgumentException("A folder cannot be copied into itself or a descendant.");
         tx.EnsureAvailable(path);
-        var subtree = Subtree(tx, item.Path, path);
+        var subtree = Subtree(tx, item.Path, path, copying: true);
         // The database holds only notes and folders, so a folder copies whole; the file store refuses a folder with
         // anything else in it.
         var changes = new List<FileChange>();
@@ -382,7 +382,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
             // confirmation before it goes with its folder.
             if (item.IsDirectory && !request.Recursive && (count > 1 || files.HoldsAnything(item.Path)))
                 throw new LibraryConflictException("The folder is not empty; recursive confirmation is required.");
-            var holds = item.IsDirectory ? tx.NotesUnder(item.Path).Select(note => note.Id).ToArray() : null;
+            var holds = item.IsDirectory ? tx.NotesUnder(item.Path).ToDictionary(note => note.Id, note => note.Path[item.Path.Length..]) : null;
             if (item.IsDirectory)
             {
                 files.AnnounceFolderGone(request.Path);
@@ -477,7 +477,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     /// A folder and everything in it, checked to fit at its new place (every path there must be one the library accepts,
     /// such as within its length limit) before anything changes or any listener hears of it.
     /// </summary>
-    private FolderTree Subtree(Transaction tx, string from, string to)
+    private FolderTree Subtree(Transaction tx, string from, string to, bool copying = false)
     {
         var subtree = new FolderTree(tx.FoldersFrom(from), tx.NotesUnder(from));
         foreach (var folder in subtree.Folders) paths.Resolve(to + folder[from.Length..]);
@@ -485,8 +485,10 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
         {
             var path = to + note.Path[from.Length..];
             paths.Resolve(path);
-            // Links to attachments are rewritten for the new place, which can make a note longer.
-            CheckSize(LibraryStore.RewriteAssetReferences(note.Markdown, note.Path, path));
+            // Links to attachments are rewritten for the new place, which can make a note longer; a copy also gets a new
+            // id first, exactly as it will be saved (any new id is the same length).
+            var markdown = copying ? NoteDocument.ReplaceId(note.Markdown, Guid.Empty) : note.Markdown;
+            CheckSize(LibraryStore.RewriteAssetReferences(markdown, note.Path, path));
         }
         return subtree;
     }
@@ -497,7 +499,7 @@ public sealed class DatabaseLibraryStore(NpgsqlDataSource source, LibraryPaths p
     {
         tx.Execute("update folders set path = @to || substr(path, length(@from) + 1) where path = @from or starts_with(path, @prefix)",
             ("to", to), ("from", from), ("prefix", from + "/"));
-        var changes = new List<FileChange> { new FileChange.MoveItem(from, to, null, [.. subtree.Notes.Select(note => note.Id)]) };
+        var changes = new List<FileChange> { new FileChange.MoveItem(from, to, null, subtree.Notes.ToDictionary(note => note.Id, note => note.Path[from.Length..])) };
         foreach (var note in subtree.Notes)
         {
             var path = to + note.Path[from.Length..];
