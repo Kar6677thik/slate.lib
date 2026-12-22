@@ -12,9 +12,9 @@ resolved=$(readlink -f "$bundle" 2>/dev/null || true)
 parent=$(dirname "$resolved")
 revision=$(basename "$resolved")
 
-if [ "$parent" != "/home/kar_thik/slate-ci/web" ] || \
+if [ "$parent" != "/home/DEPLOY_USER/slate-ci/web" ] || \
    ! printf '%s' "$revision" | grep -Eq '^[0-9a-f]{40}$'; then
-  echo "Refusing bundle outside /home/kar_thik/slate-ci/web/<40-character-sha>" >&2
+  echo "Refusing bundle outside /home/DEPLOY_USER/slate-ci/web/<40-character-sha>" >&2
   exit 2
 fi
 
