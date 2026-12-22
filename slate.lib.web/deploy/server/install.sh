@@ -1,12 +1,25 @@
 #!/bin/sh
 set -eu
 
-SOURCE=/home/kar_thik/slate-ci/web-bootstrap-20261003
+# This repository is public, so the files here hold placeholders. The installer fills them in:
+#   DEPLOY_USER     the account CI deploys as (whoever runs this with sudo)
+#   TAILNET_NAME    the first argument: the tailnet name, without .ts.net
+DEPLOY_USER="${SUDO_USER:-}"
+TAILNET_NAME="${1:-}"
+SOURCE="/home/$DEPLOY_USER/slate-ci/web-bootstrap-20261003"
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "STOP: run this installer with sudo." >&2
   exit 1
 fi
+for value in "$DEPLOY_USER" "$TAILNET_NAME"; do
+  case "$value" in
+    ""|root|*[!A-Za-z0-9_-]*)
+      echo "Usage: sudo sh install.sh <tailnet-name>   (run from the CI deploy account)" >&2
+      exit 2
+      ;;
+  esac
+done
 
 for required in slate-deploy-web web.yaml slate-web-ci.sudoers; do
   if [ ! -f "$SOURCE/$required" ]; then
@@ -22,12 +35,18 @@ if [ -e /usr/local/sbin/slate-deploy-web ] || \
   exit 1
 fi
 
-visudo -cf "$SOURCE/slate-web-ci.sudoers"
-k3s kubectl apply --dry-run=server -f "$SOURCE/web.yaml" >/dev/null
+rendered=$(mktemp -d)
+trap 'rm -rf "$rendered"' EXIT
+for file in slate-deploy-web web.yaml slate-web-ci.sudoers; do
+  sed "s|DEPLOY_USER|$DEPLOY_USER|g; s|TAILNET_NAME|$TAILNET_NAME|g" "$SOURCE/$file" > "$rendered/$file"
+done
+
+visudo -cf "$rendered/slate-web-ci.sudoers"
+k3s kubectl apply --dry-run=server -f "$rendered/web.yaml" >/dev/null
 install -d -o root -g root -m 0755 /usr/local/lib/slate-web
-install -o root -g root -m 0755 "$SOURCE/slate-deploy-web" /usr/local/sbin/slate-deploy-web
-install -o root -g root -m 0644 "$SOURCE/web.yaml" /usr/local/lib/slate-web/web.yaml
-install -o root -g root -m 0440 "$SOURCE/slate-web-ci.sudoers" /etc/sudoers.d/slate-web-ci
+install -o root -g root -m 0755 "$rendered/slate-deploy-web" /usr/local/sbin/slate-deploy-web
+install -o root -g root -m 0644 "$rendered/web.yaml" /usr/local/lib/slate-web/web.yaml
+install -o root -g root -m 0440 "$rendered/slate-web-ci.sudoers" /etc/sudoers.d/slate-web-ci
 
 if ! k3s kubectl get namespace slate-web >/dev/null 2>&1; then
   k3s kubectl create namespace slate-web

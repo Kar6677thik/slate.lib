@@ -74,6 +74,8 @@ The PWA caches static assets only. It does **not** cache authenticated API respo
 
 `Dockerfile` uses this folder as build context. `deploy/k3s/web.yaml` is the root-owned production template for the separate `slate-web` namespace. It runs as a non-root user with a read-only root filesystem, fixed resources, health probes, private-registry credentials, an ingress NetworkPolicy and a fixed ClusterIP (`10.43.0.108:3000`) that the node's Cloudflare tunnel proxies to. There is no NodePort.
 
+`TAILNET_NAME` in that file, and `DEPLOY_USER` in `deploy/server/`, are placeholders because this repository is public. `deploy/server/install.sh` fills them in. When you update a root-owned copy on the server by hand, fill them in first.
+
 The manifest optionally reads a `slate-web-intelligence` Secret. If that Secret is absent, the deployment remains in keyword-only mode. See `docs/OPERATIONS.md` for the exact pgvector and embedding-provider variables; never place their values in the ConfigMap or image.
 
 The browser uses `https://lib.karthiksurkanti.in` as its server identity. The server-side proxy maps that identity to the internal `slate.slate.svc.cluster.local` backend and validates browser write origins against the public HTTPS origin. The backend and native-client Tailscale route remain available.

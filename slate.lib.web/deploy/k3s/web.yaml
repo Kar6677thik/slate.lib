@@ -9,7 +9,7 @@ metadata:
   name: slate-web-config
   namespace: slate-web
 data:
-  SLATE_ALLOWED_SERVERS: "https://megatron.tailf67d61.ts.net,https://lib.karthiksurkanti.in"
+  SLATE_ALLOWED_SERVERS: "https://megatron.TAILNET_NAME.ts.net,https://lib.karthiksurkanti.in"
   SLATE_UPSTREAM_URL: "http://slate.slate.svc.cluster.local:8080"
   # The API's share-only listener, read by the public /s/{token} pages. Remove it to turn sharing off.
   SLATE_SHARE_UPSTREAM_URL: "http://slate.slate.svc.cluster.local:8081"

@@ -1,2 +1,2 @@
-kar_thik ALL=(root) NOPASSWD: /usr/local/sbin/slate-deploy-web *
+DEPLOY_USER ALL=(root) NOPASSWD: /usr/local/sbin/slate-deploy-web *
 
